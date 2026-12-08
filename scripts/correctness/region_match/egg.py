@@ -27,6 +27,8 @@ specification namespace ("s:" prefixed names) and the application names.
 from __future__ import annotations
 
 import itertools
+import copy
+from functools import lru_cache
 import json
 import os
 import sys
@@ -121,6 +123,7 @@ rm_le = relation("rm_le", RmIx, RmIx)
 # Rules
 # ---------------------------------------------------------------------------
 
+@lru_cache(maxsize=1)
 def _region_rule_groups() -> dict:
     """Region rules by ablation category (see scripts/correctness/eqsat_ablation.py)."""
     a, b, c = vars_("a b c", RmIx)
@@ -218,14 +221,24 @@ def _rules():
 _RULES = None
 
 
-def rules():
-    """Select rules for the explicit numerical model and ablation."""
+def policy_key():
     import eqsat_ablation as abl
     m, cats = abl.mode()
+    return km.numeric_model(), m, cats
+
+
+def rules():
+    """Prepare each numerical-policy/rule-set combination once."""
+    return _prepared_rules(*policy_key())
+
+
+@lru_cache(maxsize=32)
+def _prepared_rules(numeric_model, m, cats):
+    import eqsat_ablation as abl
     if m == "none":
         return ruleset(name="region_match_no_rules")
     groups = _region_rule_groups()
-    if km.numeric_model() == "strict":
+    if numeric_model == "strict":
         groups = {"index": groups["index"], "perm": groups.get("perm", [])}
     kept = [rule for name, group in groups.items() if name not in cats for rule in group]
     scalar = (km.algebra_rules(include_distributivity=False) if m == "full"
@@ -357,10 +370,23 @@ class EggResult:
 def check_equal(fa: Term, fs: Term, unions: list[tuple], facts: list[tuple],
                 iters: int = 10, collect: bool = True) -> EggResult:
     import proof_metrics as metrics
+    from .search import current
     seconds = metrics.deadline_seconds()
     started = time.perf_counter()
     timeout = False
     error = None
+    context = current()
+    key = None
+    if context is not None:
+        key = (policy_key(), seconds, iters, collect or metrics.measured_sizes(),
+               str(fa), str(fs), tuple((str(a), str(b)) for a, b in unions),
+               tuple((str(a), str(b)) for a, b in facts))
+        if key in context.proofs:
+            context.stats['proof_hits'] += 1
+            result = copy.copy(context.proofs[key])
+            result.ms = 0.0
+            result.cached = True
+            return result
     try:
         if seconds:
             payload=metrics.graph_call(dict(kind='region',left=str(fa),right=str(fs),
@@ -379,6 +405,10 @@ def check_equal(fa: Term, fs: Term, unions: list[tuple], facts: list[tuple],
             raise
         result = EggResult(False, 0, 0, 0, 0)
         error = str(exception)
+    result.timeout = timeout
+    result.worker_error = error
+    if context is not None and not timeout and error is None:
+        context.proofs[key] = copy.copy(result)
     metrics.emit('region_proof', matched=result.ok, proof_elapsed_ms=result.ms,
                  wall_elapsed_ms=(time.perf_counter()-started)*1000,
                  egraph_nodes=result.nodes, egraph_classes=result.classes,
@@ -391,8 +421,31 @@ def check_equal(fa: Term, fs: Term, unions: list[tuple], facts: list[tuple],
 
 def _check_equal_local(fa: Term, fs: Term, unions: list[tuple], facts: list[tuple],
                        iters: int = 10, collect: bool = True) -> EggResult:
+    from .search import current
+    context = current()
+    if context is None:
+        return _check_equal_graph(EGraph(), fa, fs, unions, facts, iters, collect)
+    key = policy_key()
+    if key not in context.graphs:
+        graph = EGraph()
+        # Register declarations and rewrites without adding application facts.
+        graph.run(rules() * 0)
+        context.graphs[key] = graph
+        context.stats['proof_graphs_prepared'] += 1
+    else:
+        context.stats['proof_graph_reuses'] += 1
+    graph = context.graphs[key]
+    graph.push()
+    try:
+        return _check_equal_graph(graph, fa, fs, unions, facts, iters, collect)
+    finally:
+        # Failed proofs must not leak equalities into the next candidate.
+        graph.pop()
+
+
+def _check_equal_graph(eg: EGraph, fa: Term, fs: Term, unions: list[tuple], facts: list[tuple],
+                       iters: int = 10, collect: bool = True) -> EggResult:
     t0 = time.perf_counter()
-    eg = EGraph()
     eg.register(fa, fs)
     for x, y in unions:
         eg.register(union(x).with_(y))

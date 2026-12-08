@@ -8,6 +8,7 @@ manifests are the only per-routine inputs.
 from __future__ import annotations
 
 import glob
+import copy
 import hashlib
 import importlib.metadata
 import itertools
@@ -28,6 +29,7 @@ from .equations import (Equation, F, FBin, FConst, FIndex, FLast, FParam, FRead,
 from .mlir_parse import parse_module
 from .literal_policy import candidate_float_literals, literal_ok
 from .symexec import NonAffine, Program, Unsupported, execute
+from . import search as SEARCH
 
 
 @dataclass
@@ -66,7 +68,7 @@ class Spec:
 
 _SPEC_CACHE: dict[str, list[Spec]] = {}
 _HERE = os.path.dirname(os.path.abspath(__file__))
-_CACHE_FORMAT = 5
+_CACHE_FORMAT = 6
 
 
 def _c_prototype_dims(c_path: str) -> dict[str, tuple[str, int]]:
@@ -271,23 +273,29 @@ def load_specs(spec_dir: str, log=None, use_cache: Optional[bool] = None, allowe
     path = None
     if use_cache:
         path = os.path.join(cache_dir(), f"specs-{ck[:32]}.pkl")
-        try:
-            with open(path, "rb") as fh:
-                specs, logs = pickle.load(fh)
-            if log:
-                for m in logs:
-                    log(m)
-            for s in specs:      # index atoms of systems built in another process
-                s.source_dir = spec_dir
-                register_atoms(getattr(s.system, "atoms", {}))
-            _SPEC_CACHE[key] = specs
-            emit("region_catalog_cache", status="disk_hit", key=ck)
-            return specs
-        except (OSError, EOFError, pickle.PickleError, AttributeError, ImportError):
-            pass
+        prepared = os.environ.get('REGION_MATCH_PREPARED_DIR')
+        sources = ([(os.path.join(prepared, os.path.basename(path)), 'prepared_hit')]
+                   if prepared else []) + [(path, 'disk_hit')]
+        for candidate, status in sources:
+            try:
+                with open(candidate, "rb") as fh:
+                    specs, logs = pickle.load(fh)
+                if not isinstance(specs, SEARCH.Catalog):
+                    continue
+                if log:
+                    for m in logs:
+                        log(m)
+                for s in specs:      # index atoms of systems built in another process
+                    s.source_dir = spec_dir
+                    register_atoms(getattr(s.system, "atoms", {}))
+                _SPEC_CACHE[key] = specs
+                emit("region_catalog_cache", status=status, key=ck)
+                return specs
+            except (OSError, EOFError, pickle.PickleError, AttributeError, ImportError):
+                pass
     logs: list[str] = []
     emit("region_catalog_cache", status="miss" if use_cache else "disabled", key=ck)
-    specs = _load_specs_uncached(spec_dir, logs.append, allowed_specs)
+    specs = SEARCH.Catalog(_load_specs_uncached(spec_dir, logs.append, allowed_specs))
     if log:
         for m in logs:
             log(m)
@@ -830,6 +838,25 @@ def _read_set(f: F, arr_key, idx_map) -> set:
 
 def compare_systems(app: System, spec: System, b: Binding, ns_spec="s:",
                     cache: Optional[dict] = None) -> CompareResult:
+    if cache is None or SEARCH.current() is None:
+        return _compare_systems(app, spec, b, ns_spec, cache)
+    from .egg import policy_key
+    from proof_metrics import deadline_seconds
+    key = ('comparison', policy_key(), deadline_seconds(), ns_spec, SEARCH.freeze(b))
+    if key in cache:
+        SEARCH.current().stats['comparison_hits'] += 1
+        return copy.deepcopy(cache[key])
+    result = _compare_systems(app, spec, b, ns_spec, cache)
+    # A killed/failed worker is not a completed comparison, even at an
+    # identical iteration budget. It must remain eligible for another try.
+    if not any(getattr(r, 'timeout', False) or getattr(r, 'worker_error', None)
+               for r in result.egg):
+        cache[key] = copy.deepcopy(result)
+    return result
+
+
+def _compare_systems(app: System, spec: System, b: Binding, ns_spec="s:",
+                     cache: Optional[dict] = None) -> CompareResult:
     if cache is None:
         cache = {}
     res = CompareResult(True)
@@ -1549,6 +1576,12 @@ def _lit_checker(spec: Spec, rename=None):
 def _single_search(app: System, specs: list[Spec], tried: list, can_emit=None,
                    direct_only=False):
     found = []
+    context = SEARCH.current()
+    if context is not None:
+        candidates = context.catalog(specs).singles(app)
+        context.stats['single_candidates_available'] += len(specs)
+        context.stats['single_candidates_selected'] += len(candidates)
+        specs = candidates
     if can_emit is not None:
         # First try bindings attaining the cost model's lower bound: no
         # layout permutations, input copies, or literal specializations. A
@@ -1559,7 +1592,7 @@ def _single_search(app: System, specs: list[Spec], tried: list, can_emit=None,
             if spec.fixed_ints:
                 continue
             t1 = time.perf_counter()
-            cache: dict = {}
+            cache = context.comparison_work(app, spec.system) if context else {}
             for b in enumerate_bindings(app, spec.system, cache,
                                         lit_ok=_lit_checker(spec), zero_cost_only=True):
                 r = compare_systems(app, spec.system, b, cache=cache)
@@ -1572,7 +1605,7 @@ def _single_search(app: System, specs: list[Spec], tried: list, can_emit=None,
         return found
     for spec in specs:
         t1 = time.perf_counter()
-        cache: dict = {}
+        cache = context.comparison_work(app, spec.system) if context else {}
         for b in enumerate_bindings(app, spec.system, cache, lit_ok=_lit_checker(spec)):
             r = compare_systems(app, spec.system, b, cache=cache)
             tried.append((spec.name, b, r))
@@ -1588,8 +1621,20 @@ def _composite_search(app: System, specs: list[Spec], tried: list, budget_s: flo
     from .compose import P1, P2, build_composites, pair_plausible, signature
     t0 = time.perf_counter()
     asig = signature(app)
-    pairs = [(s1, s2) for s1 in specs for s2 in specs
-             if s1.sig is not None and s2.sig is not None and pair_plausible(asig, s1.sig, s2.sig)]
+    context = SEARCH.current()
+    if context is not None:
+        catalog = context.catalog(specs)
+        key = (id(catalog), asig)
+        if key not in context.pairs:
+            context.pairs[key] = catalog.pairs(asig)
+        else:
+            context.stats['pair_lookup_hits'] += 1
+        pairs = context.pairs[key]
+        context.stats['pair_candidates_available'] += len(specs) ** 2
+        context.stats['pair_candidates_selected'] += len(pairs)
+    else:
+        pairs = [(s1, s2) for s1 in specs for s2 in specs
+                 if s1.sig is not None and s2.sig is not None and pair_plausible(asig, s1.sig, s2.sig)]
     stats_w["composite_pairs"] = len(pairs)
     found = []
     n_comp = 0
@@ -1597,8 +1642,16 @@ def _composite_search(app: System, specs: list[Spec], tried: list, budget_s: flo
         if time.perf_counter() - t0 > budget_s:
             stats_w["composite_truncated"] = True
             break
-        comps = build_composites(s1.system, s2.system, asig.out_ranks,
-                                 _used_params(s1.system), _used_params(s2.system))
+        key = ((context.system_key(s1.system), context.system_key(s2.system), asig.out_ranks)
+               if context else None)
+        if context and key in context.compositions:
+            comps = context.compositions[key]
+            context.stats['composition_hits'] += 1
+        else:
+            comps = build_composites(s1.system, s2.system, asig.out_ranks,
+                                     _used_params(s1.system), _used_params(s2.system))
+            if context is not None:
+                context.compositions[key] = comps
         for comp in comps:
             n_comp += 1
             if not asig.profile <= signature(comp.system).profile:
@@ -1608,7 +1661,7 @@ def _composite_search(app: System, specs: list[Spec], tried: list, budget_s: flo
                 if sp.startswith(P1):
                     return literal_ok(s1.entry, s1.argnames.get(sp[len(P1):], sp), v, "float")[0]
                 return literal_ok(s2.entry, s2.argnames.get(sp[len(P2):], sp), v, "float")[0]
-            cache: dict = {}
+            cache = context.comparison_work(app, comp.system) if context else {}
             # aliasing is checked per launch after the split (the link is
             # sequential by construction)
             for b in enumerate_bindings(app, comp.system, cache, lit_ok=lit_ok, alias_guard=False):
@@ -2029,6 +2082,7 @@ def match_function(text: str, prog: Program, specs: list[Spec], log=None, stats=
     # A large region with an extra epilogue must not hide a direct library
     # match in a subregion. Both rounds use the same equivalence proof.
     windows = list(_windows(prog))
+    prepared_windows = {}
     rounds = [(w, direct) for direct in (True, False) for w in windows]
     for ((lo, hi, end), direct_only) in rounds:
         if time.perf_counter() - t_func > func_budget:
@@ -2045,10 +2099,20 @@ def match_function(text: str, prog: Program, specs: list[Spec], log=None, stats=
         live = _live_outs(text, prog, lo, end)
         window = set(range(lo, end + 1))
         t0 = time.perf_counter()
-        try:
-            app = build_system(prog, window)
-        except (Reject, Unsupported, NotImplementedError) as ex:
-            rejections.append(f"window {lo}-{end}: {ex}")
+        window_key = tuple(sorted(window))
+        context = SEARCH.current()
+        if context and window_key in prepared_windows:
+            app = prepared_windows[window_key]
+            context.stats['window_analysis_hits'] += 1
+        else:
+            try:
+                app = build_system(prog, window)
+            except (Reject, Unsupported, NotImplementedError) as ex:
+                app = ex
+            if context:
+                prepared_windows[window_key] = app
+        if isinstance(app, Exception):
+            rejections.append(f"window {lo}-{end}: {app}")
             continue
         norm_ms = (time.perf_counter() - t0) * 1000
         if not app.equations:
@@ -2278,6 +2342,7 @@ def has_matchable_work(mlir_text: str, spec_dir: str) -> bool:
     return False
 
 
+@SEARCH.scoped
 def match_text(mlir_text: str, spec_dir: str, log=None, stats=None,
                allowed_specs=None) -> list[RegionMatch]:
     if not has_matchable_work(mlir_text, spec_dir):

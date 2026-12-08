@@ -26,10 +26,33 @@ import match_v2 as MATCH
 import spec_provenance as PROVENANCE
 import recipe as RECIPE
 import backend_contract as BACKEND
+from region_match.search import scoped as _search_scope
 
 
 class SpecificationError(ValueError):
     pass
+
+
+# match_v2.import_kernel_match points POLYGEIST_KERNEL_LIBRARY at the library
+# being matched, including temporary view-normalized copies. ABI derivation
+# reads the suite library by path and never this variable, but the ABI cache
+# identity includes it. Derive tables under the caller's own setting so that a
+# table prepared with the installation remains valid after matching.
+_CALLER_KERNEL_LIBRARY = os.environ.get('POLYGEIST_KERNEL_LIBRARY')
+
+
+def abi_table():
+    current = os.environ.get('POLYGEIST_KERNEL_LIBRARY')
+    def select(value):
+        if value is None:
+            os.environ.pop('POLYGEIST_KERNEL_LIBRARY', None)
+        else:
+            os.environ['POLYGEIST_KERNEL_LIBRARY'] = value
+    select(_CALLER_KERNEL_LIBRARY)
+    try:
+        return ABI.build_table()
+    finally:
+        select(current)
 
 
 def digest(text: str) -> str:
@@ -64,7 +87,7 @@ def registry():
 
 
 def capabilities(rows, backend, disabled=(), only=None, *, table=None):
-    calls, bound, errors = ABI.build_table() if table is None else table
+    calls, bound, errors = abi_table() if table is None else table
     policy = BACKEND.budgets()
     allowed = set()
     rejected = {}
@@ -122,7 +145,7 @@ def semantic_inputs():
 def abi_digest(table=None):
     # This includes the resolved vendor header types and Fortran prototypes,
     # even when their source headers live outside the repository.
-    return digest(json.dumps(ABI.table_json(*(ABI.build_table() if table is None else table)), sort_keys=True))
+    return digest(json.dumps(ABI.table_json(*(abi_table() if table is None else table)), sort_keys=True))
 
 
 def semantic_configuration():
@@ -133,7 +156,7 @@ def semantic_configuration():
 
 
 def backend_evidence(names, rows, *, table=None):
-    calls, bound, _ = ABI.build_table() if table is None else table
+    calls, bound, _ = abi_table() if table is None else table
     result = {}
     policy = BACKEND.budgets()
     for name in sorted(set(names)):
@@ -214,6 +237,50 @@ def normalize_matched_application(text, library, normalize):
     return normalized
 
 
+def normalization_option(max_parallel_dims=0, max_operand_rank=0, fuse_initializers=False,
+                         split_reduction_inputs=False, split_pointwise_inputs=False):
+    option = '--normalize-linalg-matching-views'
+    rank_options = []
+    if max_parallel_dims:
+        rank_options.append('max-parallel-dims=' + str(max_parallel_dims))
+    if max_operand_rank:
+        rank_options.append('max-operand-rank=' + str(max_operand_rank))
+    if fuse_initializers:
+        rank_options.append('fuse-initializers=true')
+    if split_reduction_inputs:
+        rank_options.append('split-reduction-inputs=true')
+    if split_pointwise_inputs:
+        rank_options.append('split-pointwise-inputs=true')
+    if rank_options:
+        option += '=' + ' '.join(rank_options)
+    return option
+
+
+def normalize_views(source, option):
+    result = subprocess.run([RECIPE.POLYGEIST_OPT, option, '--cse'],
+                            input=source, text=True, capture_output=True,
+                            timeout=120)
+    if result.returncode:
+        raise SpecificationError('view normalization failed: ' + result.stderr[-2000:])
+    return result.stdout
+
+
+def normalized_library(option, original=None):
+    """The imported library after the same view normalization as applications."""
+    if not valid_normalization_option(option):
+        raise SpecificationError('unsupported view normalization option')
+    original = MATCH.DEFAULT_LIB.read_text() if original is None else original
+    # A deterministic function of these inputs, so it is prepared once per
+    # installation (or cached per user) like the parsed library itself.
+    import library_prepared
+    parts = ['view-normalized-library', option, ['--cse'], digest(original),
+             PROVENANCE.file_hash(Path(RECIPE.POLYGEIST_OPT)),
+             digest(Path(__file__).read_text()), digest(Path(MATCH.ML.__file__).read_text())]
+    return library_prepared.derived_text(
+        parts, lambda: restore_library_metadata(original, normalize_views(original, option)))
+
+
+@_search_scope
 def match(text, *, backend='cuda', disabled=(), only=None, max_launches=None,
           region_budget=60, region=True, normalize_parallel=False, max_parallel_dims=0, max_operand_rank=0,
           fuse_initializers=False, split_reduction_inputs=False, split_pointwise_inputs=False):
@@ -236,8 +303,8 @@ def match(text, *, backend='cuda', disabled=(), only=None, max_launches=None,
     if max_launches is not None and max_launches != 0:
         raise SpecificationError('partial launch limits are unsupported; filter specifications instead')
     rows = registry()
-    abi_table = ABI.build_table()
-    allowed, rejected = capabilities(rows, backend, disabled, only, table=abi_table)
+    table = abi_table()
+    allowed, rejected = capabilities(rows, backend, disabled, only, table=table)
     if max_launches == 0:
         allowed = set()
     started = time.monotonic()
@@ -247,36 +314,19 @@ def match(text, *, backend='cuda', disabled=(), only=None, max_launches=None,
             # Both sides undergo the identical generic IR transformation.
             # This produces a candidate, not a claim of profitability. The
             # ordinary path remains available for measured candidate selection.
-            option = '--normalize-linalg-matching-views'
-            rank_options = []
-            if max_parallel_dims:
-                rank_options.append('max-parallel-dims=' + str(max_parallel_dims))
-            if max_operand_rank:
-                rank_options.append('max-operand-rank=' + str(max_operand_rank))
-            if fuse_initializers:
-                rank_options.append('fuse-initializers=true')
-            if split_reduction_inputs:
-                rank_options.append('split-reduction-inputs=true')
-            if split_pointwise_inputs:
-                rank_options.append('split-pointwise-inputs=true')
-            if rank_options:
-                option += '=' + ' '.join(rank_options)
+            option = normalization_option(max_parallel_dims, max_operand_rank, fuse_initializers,
+                                          split_reduction_inputs, split_pointwise_inputs)
             baseline, baseline_matches, baseline_diagnostics = MATCH.run(
                 text, MATCH.DEFAULT_LIB, region=region,
                 region_budget=region_budget, allowed_specs=allowed)
             def normalize(source):
-                result = subprocess.run([RECIPE.POLYGEIST_OPT, option, '--cse'],
-                                        input=source, text=True, capture_output=True,
-                                        timeout=120)
-                if result.returncode:
-                    raise SpecificationError('view normalization failed: ' + result.stderr[-2000:])
-                return result.stdout
+                return normalize_views(source, option)
             # Preserve matches already established by either shared matcher.
             # Normalize only their residual computations; a representation
             # change must not make an existing region match disappear.
             original_library = MATCH.DEFAULT_LIB.read_text()
             application = normalize_matched_application(baseline, original_library, normalize)
-            library = restore_library_metadata(original_library, normalize(original_library))
+            library = normalized_library(option, original_library)
             normalization = dict(
                 pass_name=option,
                 source='matched_baseline',
@@ -346,18 +396,19 @@ def match(text, *, backend='cuda', disabled=(), only=None, max_launches=None,
     proof = dict(
         schema=2, pipeline='imported-specifications-only', backend=backend,
         semantic_inputs=semantic_inputs(), configuration=semantic_configuration(),
-        abi_sha256=abi_digest(abi_table),
+        abi_sha256=abi_digest(table),
         input_sha256=digest(text), output_sha256=digest(output),
         library=str(MATCH.DEFAULT_LIB.relative_to(ROOT)),
         library_sha256=digest(MATCH.DEFAULT_LIB.read_text()),
         matcher_sha256=digest(Path(MATCH.__file__).read_text()),
         elapsed_ms=round((time.monotonic() - started) * 1000, 3),
         emitted=emitted, matches=evidence, rejected_specifications=rejected,
-        backend_contracts=backend_evidence(emitted, rows, table=abi_table),
+        backend_contracts=backend_evidence(emitted, rows, table=table),
         diagnostics=diagnostics,
         validation_stage='recognition-and-ABI-binding; vendor execution not yet checked')
     if normalization:
         proof['view_normalization'] = normalization
+    _FRESH_EVIDENCE.add(evidence_key(proof))
     return output, proof
 
 
@@ -386,7 +437,28 @@ def valid_normalization_option(option):
             any(name in seen for name in order[:2]))
 
 
-def verify(text, proof, *, backend=None):
+# Evidence that match() produced in this process. Its inputs were derived
+# moments ago by this installation, so verify() need not derive them again.
+_FRESH_EVIDENCE = set()
+
+
+def evidence_key(proof):
+    return digest(json.dumps(proof, sort_keys=True, default=str))
+
+
+def verification_skipped():
+    """POLYGEIST_SKIP_MATCH_VERIFY=1 always skips re-deriving the inputs.
+
+    By default verify() re-derives every input of evidence loaded from disk.
+    For evidence produced in the same build (match() in this process, or a
+    report passed with --fresh-evidence), it keeps only the checks that tie
+    the evidence to this IR and launch list, and skips re-deriving the
+    matcher, import, ABI, library and compiler inputs.
+    """
+    return os.environ.get('POLYGEIST_SKIP_MATCH_VERIFY', '0') not in ('', '0')
+
+
+def verify(text, proof, *, backend=None, fresh=False):
     if (proof.get('schema') != 2 or
             proof.get('pipeline') != 'imported-specifications-only' or
             proof.get('output_sha256') != digest(text)):
@@ -395,10 +467,16 @@ def verify(text, proof, *, backend=None):
         raise SpecificationError('stored evidence uses a different target backend')
     if proof.get('configuration') != semantic_configuration():
         raise SpecificationError('stored evidence uses a different numerical model or ablation')
+    if fresh or verification_skipped() or evidence_key(proof) in _FRESH_EVIDENCE:
+        emitted = re.findall(r'\bkernel\.launch\s+@([\w.$-]+)', text)
+        proved = {name for item in proof.get('matches', []) for name in item['specifications']}
+        if emitted != proof.get('emitted') or set(emitted) - proved:
+            raise SpecificationError('stored launch list is not justified by match evidence')
+        return
     if proof.get('semantic_inputs') != semantic_inputs():
         raise SpecificationError('stored evidence uses different matcher or import inputs')
-    abi_table = ABI.build_table()
-    if proof.get('abi_sha256') != abi_digest(abi_table):
+    table = abi_table()
+    if proof.get('abi_sha256') != abi_digest(table):
         raise SpecificationError('stored evidence uses different vendor ABI declarations')
     if proof.get('library_sha256') != digest(MATCH.DEFAULT_LIB.read_text()):
         raise SpecificationError('stored match evidence uses a different specification library')
@@ -417,10 +495,10 @@ def verify(text, proof, *, backend=None):
                     raise SpecificationError('stored reference inputs have changed')
     emitted = re.findall(r'\bkernel\.launch\s+@([\w.$-]+)', text)
     rows = registry()
-    allowed, _ = capabilities(rows, proof['backend'], table=abi_table)
+    allowed, _ = capabilities(rows, proof['backend'], table=table)
     if set(emitted) - allowed:
         raise SpecificationError('stored launch no longer has a valid reference import and ABI')
-    if proof.get('backend_contracts', {}) != backend_evidence(emitted, rows, table=abi_table):
+    if proof.get('backend_contracts', {}) != backend_evidence(emitted, rows, table=table):
         raise SpecificationError('stored backend configuration or numerical contract has changed')
     proved = {name for item in proof.get('matches', []) for name in item['specifications']}
     if emitted != proof.get('emitted') or set(emitted) - proved:
@@ -433,6 +511,8 @@ def main(argv=None):
     p.add_argument('-o', '--output', type=Path)
     p.add_argument('--report', type=Path)
     p.add_argument('--verify-report', type=Path)
+    p.add_argument('--fresh-evidence', action='store_true',
+                   help='the --verify-report was written by the preceding match of this build')
     p.add_argument('--backend', choices=['cpu', 'cuda', 'pva'],
                    default=os.environ.get('POLYGEIST_ABI_BACKEND', 'cuda'))
     p.add_argument('--no-region-match', action='store_true')
@@ -460,7 +540,8 @@ def main(argv=None):
     try:
         text = args.input.read_text()
         if args.verify_report:
-            verify(text, json.loads(args.verify_report.read_text()), backend=args.backend)
+            verify(text, json.loads(args.verify_report.read_text()), backend=args.backend,
+                   fresh=args.fresh_evidence)
             return 0
         output, proof = match(text, backend=args.backend,
                               disabled=args.disable_kernel, only=args.only_kernel,

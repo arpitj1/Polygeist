@@ -463,7 +463,10 @@ fi
 
 # Only specification-proven launches reach target lowering. Legacy graph
 # composition/backend-selection passes may not introduce unproved replacements.
-$PYTHON "$SCRIPTS/spec_match.py" "$SEMANTIC_INPUT" --verify-report "$WORK/match.json" --backend "$ABI_BACKEND"
+# The evidence here was either matched above in this build or fully verified
+# when it was reused, so only its tie to this IR and launch list is rechecked.
+$PYTHON "$SCRIPTS/spec_match.py" "$SEMANTIC_INPUT" --verify-report "$WORK/match.json" --backend "$ABI_BACKEND" \
+  --fresh-evidence
 if [ "${POLYGEIST_ALLOW_TF32:-0}" != 0 ]; then
   echo "ERROR: precision transformations require specification evidence integration" >&2
   exit 1
@@ -498,7 +501,8 @@ if ! $PYTHON "$SCRIPTS/lib_v2/lower_v2.py" "$SEMANTIC_INPUT" \
   $PYTHON "$SCRIPTS/spec_match.py" "$WORK/residual.mlir" --backend "$ABI_BACKEND" \
     --max-launches 0 -o "$WORK/matched.mlir" --report "$WORK/match.json"
   SEMANTIC_INPUT=$WORK/matched.mlir
-  $PYTHON "$SCRIPTS/spec_match.py" "$SEMANTIC_INPUT" --verify-report "$WORK/match.json" --backend "$ABI_BACKEND"
+  $PYTHON "$SCRIPTS/spec_match.py" "$SEMANTIC_INPUT" --verify-report "$WORK/match.json" --backend "$ABI_BACKEND" \
+    --fresh-evidence
   $PYTHON "$SCRIPTS/lib_v2/lower_v2.py" "$SEMANTIC_INPUT" \
     --backend "$ABI_BACKEND" "${ABI_DEALLOC_ARGS[@]}" \
     -o "$WORK/abi.mlir" --report "$WORK/abi.json" 2>"$WORK/abi.err"

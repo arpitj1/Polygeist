@@ -1,9 +1,9 @@
 """Content-validated storage for derived library-call metadata.
 
-Reference C prototypes are preprocessed on every invocation, including cache
-hits. This accounts for transitive includes, compiler defaults and environment
-without trusting a saved list of header dependencies. Application proofs and
-backend eligibility checks are never cached here.
+This is the fallback when no valid installation-time table is available from
+abi_prepared. Reference prototypes are preprocessed before this cache is used,
+accounting for transitive includes, compiler defaults and environment.
+Application proofs and backend eligibility checks are never cached here.
 """
 import dataclasses
 import hashlib

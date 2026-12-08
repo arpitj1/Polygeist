@@ -46,7 +46,6 @@ import glob
 import json
 import os
 import re
-import subprocess
 import sys
 import time
 from dataclasses import dataclass, field, asdict
@@ -330,15 +329,19 @@ def manifest_entry(spec: str):
 
 
 @functools.lru_cache(maxsize=None)
-def spec_c_prototype(spec: str) -> tuple[str, list[SpecArg]]:
-    """Preprocess raised/<spec>.c and parse the definition of <spec>."""
+def preprocessed_spec(spec: str):
+    """Reference text and its complete preprocessor dependency closure."""
+    import abi_prepared
     src = SPEC_DIR / "raised" / f"{spec}.c"
     if not src.exists():
         raise AbiError(f"missing spec wrapper {src}")
-    p = subprocess.run([CLANG, "-E", "-P", str(src)], capture_output=True, text=True)
-    if p.returncode:
-        raise AbiError(f"preprocessing {src} failed: {p.stderr[-400:]}")
-    text = re.sub(r"\s+", " ", p.stdout)
+    return abi_prepared.preprocess(sys.modules[__name__], src)
+
+
+@functools.lru_cache(maxsize=None)
+def spec_c_prototype(spec: str) -> tuple[str, list[SpecArg]]:
+    """Preprocess raised/<spec>.c and parse the definition of <spec>."""
+    text = re.sub(r"\s+", " ", preprocessed_spec(spec)[0])
     # VLA extents may contain casts, sizeof, or parenthesized expressions.
     # Find the complete parameter list before checking for a definition;
     # stopping at its first ')' confuses these extents with declarations.
@@ -610,14 +613,22 @@ def _classify_managed(proto: CProto, managed_names: list[str], returns: bool, li
 def build_table(specs: Optional[list[str]] = None) -> tuple[dict[str, CallAbi], dict[str, SpecAbi], dict[str, str]]:
     """Return current (calls, specs, errors), reusing validated metadata."""
     import abi_cache
+    import abi_prepared
     started = time.monotonic()
     global MANIFEST
     MANIFEST = _manifest_entries()
     names = specs if specs is not None else sorted(MANIFEST)
+    classes = {cls.__name__: cls for cls in (CParam, CProto, FParam, FProto,
+                SpecArg, AbiParam, Managed, CallAbi, SpecAbi)}
     # These helpers otherwise retain stale declarations if an input changes
     # between two build_table calls in the same Python process.
-    for function in (spec_c_prototype, spec_intents, header_info, fortran_proto):
+    for function in (preprocessed_spec, spec_c_prototype, spec_intents, header_info, fortran_proto):
         function.cache_clear()
+    prepared = abi_prepared.load(sys.modules[__name__], names, classes)
+    if prepared is not None:
+        key, table = prepared
+        abi_cache.event("prepared_hit", key, time.monotonic() - started)
+        return table
     # warm the preprocessor cache in parallel (one clang -E per spec)
     from concurrent.futures import ThreadPoolExecutor
     def prototype_input(name):
@@ -631,8 +642,6 @@ def build_table(specs: Optional[list[str]] = None) -> tuple[dict[str, CallAbi], 
     key = None
     if cache_dir is not None:
         key = abi_cache.fingerprint(sys.modules[__name__], names, prototypes)
-        classes = {cls.__name__: cls for cls in (CParam, CProto, FParam, FProto,
-                    SpecArg, AbiParam, Managed, CallAbi, SpecAbi)}
         cached = abi_cache.load(cache_dir, key, classes)
         if cached is not None:
             abi_cache.event("hit", key, time.monotonic() - started)

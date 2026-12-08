@@ -114,8 +114,21 @@ class Spec:
 
 class Library:
     def __init__(self, path: Path):
-        self.path = path
+        # The prepared form depends only on the library text, manifests and
+        # parser sources; see library_prepared.py. A miss builds it below.
+        import library_prepared
         text = path.read_text()
+        state = library_prepared.load(sys.modules[__name__], text)
+        if state is None:
+            self._build(path, text)
+            library_prepared.save(sys.modules[__name__], text,
+                                  {k: v for k, v in self.__dict__.items() if k != "path"})
+        else:
+            self.__dict__.update(state)
+        self.path = path
+
+    def _build(self, path: Path, text: str):
+        self.path = path
         self.text = text
         self.mod = ML.Module(text)
         metas = {}
@@ -1842,6 +1855,10 @@ def diagnose(matcher: Matcher, lib: Library, consumed: set[int]) -> list[dict]:
 # CLI
 # ---------------------------------------------------------------------------
 
+from region_match.search import scoped as _search_scope
+
+
+@_search_scope
 def run(text: str, lib_path: Path, region: bool = True, diag: bool = False,
         region_budget: int = 600, allowed_specs=None):
     import_kernel_match(lib_path)

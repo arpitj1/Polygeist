@@ -182,6 +182,30 @@ else:
             self.assertEqual([s.name for s in M.load_specs(str(self.specs), allowed_specs={'copy'})], ['copy'])
             self.assertEqual(M.load_specs(str(self.specs), allowed_specs={'missing'}), [])
 
+    def test_prepared_catalog_is_read_only_and_stale_inputs_fall_back(self):
+        self.populate()
+        prepared = self.root/'prepared'
+        writable = self.root/'runtime'
+        with patch.dict(os.environ, REGION_MATCH_CACHE_DIR=str(prepared),
+                        REGION_MATCH_PREPARED_DIR=''), patch.object(M, '_SPEC_CACHE', {}):
+            original = M.load_specs(str(self.specs))
+        before = {p.name:p.read_bytes() for p in prepared.iterdir()}
+        prepared.chmod(0o555)
+        self.addCleanup(prepared.chmod, 0o755)
+        with patch.dict(os.environ, REGION_MATCH_CACHE_DIR=str(writable),
+                        REGION_MATCH_PREPARED_DIR=str(prepared)), patch.object(M, '_SPEC_CACHE', {}):
+            with patch.object(M, '_load_specs_uncached', side_effect=AssertionError('prepared miss')):
+                restored = M.load_specs(str(self.specs))
+            self.assertEqual([s.name for s in restored], [s.name for s in original])
+            self.assertFalse(writable.exists())
+            source = self.specs/'ref_c/copy.c'
+            source.write_text(source.read_text()+'\n')
+            with patch.object(M, '_load_specs_uncached', wraps=M._load_specs_uncached) as fresh:
+                M.load_specs(str(self.specs))
+                fresh.assert_called_once()
+            self.assertTrue(list(writable.glob('*.pkl')))
+        self.assertEqual({p.name:p.read_bytes() for p in prepared.iterdir()}, before)
+
     def test_cache_key_tracks_proof_code_and_library_version(self):
         code = self.root/'code'
         region = code/'region_match'
