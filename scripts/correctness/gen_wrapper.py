@@ -18,14 +18,21 @@ import sys
 def extract_macro_prelude(c_text: str) -> str:
     """Copy simple #define constants needed by fixed-size plain C arrays."""
     lines = []
-    for line in c_text.splitlines():
-        m = re.match(r"^\s*#\s*define\s+([A-Za-z_]\w*)\b(.*)$", line)
+    # Preprocessor logical lines: a trailing backslash continues the directive.
+    # Copying only a definition's first physical line would leave its final
+    # backslash in front of the generated #endif ("unterminated #ifndef").
+    logical = re.sub(r"\\[ \t]*\r?\n", " ", c_text)
+    for line in logical.splitlines():
+        m = re.match(r"^\s*#\s*define\s+([A-Za-z_]\w*)(.*)$", line)
         if not m:
             continue
         name = m.group(1)
-        rest = m.group(2).strip()
-        if "(" in name:
+        rest = m.group(2)
+        # A parenthesis directly after the name makes a function-like macro;
+        # rewriting it as `#define NAME (params) body` would change its meaning.
+        if rest.startswith("("):
             continue
+        rest = rest.strip()
         if rest:
             lines.append(f"#ifndef {name}")
             lines.append(f"#define {name} {rest}")
@@ -42,6 +49,288 @@ def infer_dtype(c_text: str) -> str:
             re.search(r"\b(?:const\s+)?float\s*\*\s*[A-Za-z_]\w*", c_text)):
         return "float"
     return "double"
+
+
+# ─── Pointer extents from the kernel body ───────────────────────────────
+# A pointer parameter has no bound in its type, and an integer parameter does
+# not say which pointer it bounds: llama2.c's matmul(xout, x, w, n, d) reads
+# x[j] (j < n) and w[i * n + j] (i < d) and writes xout[i].  The body fixes
+# each pointer's footprint, the largest subscript plus one, which any extent
+# passed to the runtime must cover.  The model is small and exact or silent:
+# subscripts must be polynomials over unmodified integer parameters, object-
+# like macros of the source and counted for-loop variables
+# (`for (v = lo; v < hi; v++)`, lo >= 0).  Each loop variable is replaced by
+# the iteration that maximises the subscript (the last one when the subscript
+# grows with it, the first when it shrinks).  Anything else -- another use of
+# the pointer, data-dependent or non-polynomial subscripts, subscripts with no
+# single largest form -- gives no footprint.  Sizes are taken as >= 0.
+
+_SCALAR_DECL = r"(?:(?:const|unsigned|signed|long|short|int|size_t|int64_t|int32_t)\s+)*"
+
+
+def _matching(text: str, pos: int, open_c: str, close_c: str):
+    depth = 0
+    for i in range(pos, len(text)):
+        if text[i] == open_c:
+            depth += 1
+        elif text[i] == close_c:
+            depth -= 1
+            if depth == 0:
+                return i
+    return None
+
+
+def _strip_c_noise(text: str) -> str:
+    """Blank comments, literals and preprocessor lines, keeping offsets."""
+    blank = lambda m: re.sub(r"[^\n]", " ", m.group(0))
+    text = re.sub(r"/\*.*?\*/|//[^\n]*|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'",
+                  blank, text, flags=re.DOTALL)
+    return re.sub(r"(?m)^[ \t]*#[^\n]*", blank, text)
+
+
+def _statement_end(body: str, pos: int):
+    """Offset just past the statement starting at or after `pos`."""
+    while pos < len(body) and body[pos].isspace():
+        pos += 1
+    if pos >= len(body):
+        return None
+    if body[pos] == '{':
+        close = _matching(body, pos, '{', '}')
+        return None if close is None else close + 1
+    head = re.match(r"(for|while|if|switch)\s*\(", body[pos:])
+    if head:
+        close = _matching(body, pos + head.end() - 1, '(', ')')
+        end = None if close is None else _statement_end(body, close + 1)
+        if end is not None and head.group(1) == 'if':
+            other = re.match(r"\s*else\b", body[end:])
+            if other:
+                end = _statement_end(body, end + other.end())
+        return end
+    if re.match(r"do\b", body[pos:]):
+        return None
+    depth = 0
+    for i in range(pos, len(body)):
+        if body[i] in '([{':
+            depth += 1
+        elif body[i] in ')]}':
+            depth -= 1
+        elif body[i] == ';' and depth == 0:
+            return i + 1
+    return None
+
+
+def _poly_add(a, b, sign=1):
+    out = dict(a)
+    for k, v in b.items():
+        out[k] = out.get(k, 0) + sign * v
+        if out[k] == 0:
+            del out[k]
+    return out
+
+
+def _poly_mul(a, b):
+    out = {}
+    for ka, va in a.items():
+        for kb, vb in b.items():
+            k = tuple(sorted(ka + kb))
+            out[k] = out.get(k, 0) + va * vb
+            if out[k] == 0:
+                del out[k]
+    return out
+
+
+def _poly_subst(poly, var, value):
+    out = {}
+    for mono, coeff in poly.items():
+        term = {tuple(s for s in mono if s != var): coeff}
+        for _ in range(mono.count(var)):
+            term = _poly_mul(term, value)
+        out = _poly_add(out, term)
+    return out
+
+
+def _c_poly(expr: str):
+    """Polynomial {sorted symbol tuple: int} for a C +,-,* expression."""
+    import ast
+    expr = re.sub(r"\b(\d+)[uUlL]+\b", r"\1", expr.strip())
+    if not expr or not re.fullmatch(r"[\w\s+\-*()]+", expr):
+        return None
+    try:
+        tree = ast.parse(expr, mode='eval').body
+    except SyntaxError:
+        return None
+
+    def walk(node):
+        if isinstance(node, ast.Constant) and type(node.value) is int:
+            return {(): node.value} if node.value else {}
+        if isinstance(node, ast.Name):
+            return {(node.id,): 1}
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            inner = walk(node.operand)
+            if inner is None:
+                return None
+            return inner if isinstance(node.op, ast.UAdd) else _poly_add({}, inner, -1)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult)):
+            lhs, rhs = walk(node.left), walk(node.right)
+            if lhs is None or rhs is None:
+                return None
+            if isinstance(node.op, ast.Mult):
+                return _poly_mul(lhs, rhs)
+            return _poly_add(lhs, rhs, 1 if isinstance(node.op, ast.Add) else -1)
+        return None
+
+    return walk(tree)
+
+
+def _counted_loop(header: str):
+    """(var, lo, hi) for `v = lo; v < hi; v++`, hi exclusive; else None."""
+    parts = header.split(';')
+    if len(parts) != 3:
+        return None
+    init = re.fullmatch(rf"\s*{_SCALAR_DECL}([A-Za-z_]\w*)\s*=\s*(.+?)\s*", parts[0])
+    if not init:
+        return None
+    var = init.group(1)
+    v = re.escape(var)
+    cond = parts[1].strip()
+    m = (re.fullmatch(rf"{v}\s*(<=?)\s*(.+)", cond) or
+         re.fullmatch(rf"(.+?)\s*(>=?)\s*{v}", cond))
+    if not m:
+        return None
+    if m.group(1) in ('<', '<='):
+        op, bound = m.group(1), m.group(2)
+    else:
+        op, bound = m.group(2), m.group(1)
+    if not re.fullmatch(rf"\s*(?:\+\+\s*{v}|{v}\s*\+\+|{v}\s*\+=\s*1|"
+                        rf"{v}\s*=\s*{v}\s*\+\s*1)\s*", parts[2]):
+        return None
+    lo, hi = _c_poly(init.group(2)), _c_poly(bound)
+    if lo is None or hi is None:
+        return None
+    if op == '<=':
+        hi = _poly_add(hi, {(): 1})
+    return var, lo, hi
+
+
+def _poly_c(poly, order) -> str:
+    """C text for a polynomial; symbols in `order` first."""
+    rank = lambda s: (order.index(s) if s in order else len(order), s)
+    terms = []
+    for mono, coeff in poly.items():
+        mono = tuple(sorted(mono, key=rank))
+        terms.append((not mono, coeff < 0, -len(mono), [rank(s) for s in mono], mono, coeff))
+    terms.sort(key=lambda t: t[:4])
+    text = ''
+    for _, _, _, _, mono, coeff in terms:
+        factors = list(mono)
+        if abs(coeff) != 1 or not factors:
+            factors.insert(0, str(abs(coeff)))
+        term = ' * '.join(factors)
+        if not text:
+            text = term if coeff > 0 else f"-{term}"
+        else:
+            text += f" {'+' if coeff > 0 else '-'} {term}"
+    text = text or '0'
+    return text if re.fullmatch(r"\w+", text) else f"({text})"
+
+
+def infer_body_extents(c_text: str, kernel_name: str, pointers, int_params):
+    """Map each pointer whose footprint the body fixes to (C text, poly)."""
+    clean = _strip_c_noise(c_text)
+    head = re.search(
+        rf"(?:void|int|DATA_TYPE|float|double)\s+{re.escape(kernel_name)}"
+        rf"\s*\((.*?)\)\s*\{{", clean, re.DOTALL)
+    if not head:
+        return {}
+    close = _matching(clean, head.end() - 1, '{', '}')
+    if close is None:
+        return {}
+    body = clean[head.end() - 1:close + 1]
+
+    loops = []
+    for m in re.finditer(r"\bfor\s*\(", body):
+        hdr_close = _matching(body, m.end() - 1, '(', ')')
+        end = None if hdr_close is None else _statement_end(body, hdr_close + 1)
+        if end is None:
+            return {}
+        loop = _counted_loop(body[m.end():hdr_close])
+        if loop:
+            loops.append((m.start(), end, (m.start(), hdr_close + 1)) + loop)
+
+    def mutated(name, allowed_spans=()):
+        n = re.escape(name)
+        pattern = (rf"\b{n}\s*(?:[-+*/%&|^]|<<|>>)?=(?!=)|"
+                   rf"\b{n}\s*(?:\+\+|--)|(?:\+\+|--)\s*{n}\b|&\s*{n}\b")
+        return any(not any(a <= m.start() < b for a, b in allowed_spans)
+                   for m in re.finditer(pattern, body))
+
+    loop_vars = {lp[3] for lp in loops}
+    for var in loop_vars:
+        if mutated(var, [lp[2] for lp in loops if lp[3] == var]):
+            return {}
+    macros = set(re.findall(r"(?m)^\s*#\s*define\s+([A-Za-z_]\w*)(?![\w(])", c_text))
+    sizes = {p for p in int_params if not mutated(p)} | (macros - set(pointers))
+    order = list(int_params) + sorted(macros)
+
+    def nonnegative(poly, symbols):
+        return all(c >= 0 for c in poly.values()) and all(
+            s in symbols for mono in poly for s in mono)
+
+    extents = {}
+    for name in pointers:
+        uses = list(re.finditer(rf"\b{re.escape(name)}\b", body))
+        candidates = []
+        for use in uses:
+            bracket = re.match(r"\s*\[", body[use.end():])
+            if not bracket or re.search(r"&\s*$", body[:use.start()]):
+                candidates = None
+                break
+            start = use.end() + bracket.end() - 1
+            stop = _matching(body, start, '[', ']')
+            index = None if stop is None else _c_poly(body[start + 1:stop])
+            if index is None:
+                candidates = None
+                break
+            enclosing = sorted((lp for lp in loops if lp[0] <= use.start() < lp[1]),
+                               key=lambda lp: -lp[0])
+            bound = set(sizes)
+            for lp in reversed(enclosing):  # outermost first: lower bounds >= 0
+                if not nonnegative(lp[4], bound):
+                    break
+                bound.add(lp[3])
+            poly = index
+            for lp in enclosing:  # innermost first: its bounds use outer vars
+                var, lo, hi = lp[3], lp[4], lp[5]
+                if not any(var in mono for mono in poly):
+                    continue
+                if var not in bound:
+                    poly = None
+                    break
+                signs = {c > 0 for mono, c in poly.items() if var in mono}
+                if len(signs) != 1:
+                    poly = None
+                    break
+                last = _poly_add(hi, {(): 1}, -1) if signs == {True} else lo
+                poly = _poly_subst(poly, var, last)
+            if poly is None or any(s not in sizes for mono in poly for s in mono):
+                candidates = None
+                break
+            candidates.append(_poly_add(poly, {(): 1}))
+        if not candidates:
+            continue
+        top = [p for p in candidates
+               if all(all(c >= 0 for c in _poly_add(p, q, -1).values())
+                      for q in candidates)]
+        if top:
+            extents[name] = (_poly_c(top[0], order), top[0])
+    return extents
+
+
+def _covers(extent: str, footprint) -> bool:
+    """Does C extent text provably hold `footprint` elements for all sizes?"""
+    poly = _c_poly(extent)
+    return poly is not None and all(
+        c >= 0 for c in _poly_add(poly, footprint, -1).values())
 
 
 def parse_signature(c_text: str, kernel_name: str):
@@ -105,6 +394,13 @@ def parse_signature(c_text: str, kernel_name: str):
         a.split()[-1].strip('*') for a in args
         if re.match(r"^\s*(?:const\s+)?int\b", a)
     }
+    # The body's footprint is what the extent must cover (see
+    # infer_body_extents); the conventions below are checked against it.
+    body_extents = infer_body_extents(
+        c_text, kernel_name,
+        [_parse_plain_c_pointer(a)[0] for a in args if _is_plain_c_pointer(a)],
+        [a.split()[-1] for a in args
+         if re.match(r"^\s*(?:const\s+)?int\s+[A-Za-z_]\w*\s*$", a)])
     for a in args:
         pointer_array = re.match(
             r"^\s*(uint32_t|int32_t)\s*\(\s*\*\s*(?:restrict\s+)?"
@@ -171,6 +467,7 @@ def parse_signature(c_text: str, kernel_name: str):
             # Extracted kernels often use pointer signatures instead of fixed
             # C arrays. Infer the 1D memref extent from common scalar args.
             name, is_const, pointer_type = _parse_plain_c_pointer(a)
+            size = None
             if name in extent_map:
                 size = extent_map[name]
             elif name == "tmor":
@@ -191,9 +488,26 @@ def parse_signature(c_text: str, kernel_name: str):
                 size = "(h * w)"
             elif "n" in scalar_ints:
                 size = "n"
-            elif "N" in c_text:
+            elif re.search(r"\bN\b", c_text):
+                # A fixture-level extent macro (#define N or -DN). Match the
+                # identifier, not any capital N (NULL, INT_MIN, ...): run.c
+                # has no N, and a wrapper naming it cannot compile.
                 size = "N"
-            else:
+            elif len(scalar_ints) == 1:
+                # The only integer parameter bounds every pointer operand, as
+                # in llama2.c's rmsnorm(o, x, weight, size) and softmax(x, size).
+                size = next(iter(scalar_ints))
+            if name in body_extents and name not in extent_map:
+                # A convention may name the whole allocation, of which the
+                # kernel touches part (a 3x3 filter skips the border), so it
+                # stays when it provably covers every access.  One that does
+                # not is wrong for some sizes -- llama2.c's matmul sized xout
+                # and w by n -- and the byte counts passed to the runtime
+                # would overrun or truncate the buffer: use the footprint.
+                footprint_text, footprint = body_extents[name]
+                if size is None or not _covers(size, footprint):
+                    size = footprint_text
+            if size is None:
                 raise ValueError(f"Couldn't infer pointer extent for arg: {a}")
             prefix = ('U' if pointer_type == 'uint8_t' else
                       'B' if pointer_type == 'int8_t' else

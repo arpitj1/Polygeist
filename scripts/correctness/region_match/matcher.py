@@ -225,8 +225,8 @@ def _cache_key(spec_dir: str) -> str:
     from kernel_match import numeric_model
     h.update(numeric_model().encode())
     h.update(os.environ.get("EQSAT_ABLATION", "full").encode())
-    from proof_metrics import deadline_seconds
-    h.update(str(deadline_seconds()).encode())
+    # The proof deadline is not an input: the catalog is built without one
+    # (see load_specs), so preparation and builds share entries.
     h.update(f"fmt{_CACHE_FORMAT} py{sys.version_info[:3]}".encode())
     files = sorted(glob.glob(os.path.join(_HERE, "*.py")))
     files += [os.path.join(os.path.dirname(_HERE), name) for name in
@@ -295,7 +295,12 @@ def load_specs(spec_dir: str, log=None, use_cache: Optional[bool] = None, allowe
                 pass
     logs: list[str] = []
     emit("region_catalog_cache", status="miss" if use_cache else "disabled", key=ck)
-    specs = SEARCH.Catalog(_load_specs_uncached(spec_dir, logs.append, allowed_specs))
+    # Stage translation validation proves properties of the reference library
+    # alone. Run it to completion, independent of POLYGEIST_SATURATION_TIMEOUT,
+    # so the catalog is a function of the cache-key inputs only.
+    from proof_metrics import without_deadline
+    with without_deadline():
+        specs = SEARCH.Catalog(_load_specs_uncached(spec_dir, logs.append, allowed_specs))
     if log:
         for m in logs:
             log(m)

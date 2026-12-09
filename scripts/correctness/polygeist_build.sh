@@ -9,6 +9,9 @@
 #                      [--harness=HARNESS.c] [--whole-program] [--no-debuf]
 #                      [--semantic-mlir=COMPOSED.mlir]
 #                      <kernel.c> [gcc-passthrough-flags...]
+#   polygeist_build.sh [--target=...] --prepare-runtime=DIR
+#                       Compile the input-independent runtime objects of the
+#                       target once and record them in DIR (no input file).
 #
 # Defaults:
 #   --target=host       Produce a binary for the local machine. On an x86
@@ -49,10 +52,20 @@
 #   POLYGEIST_ABI_CACHE_DIR=/path/to/cache
 #                       Content-validated library-call metadata cache. Set
 #                       POLYGEIST_ABI_NO_CACHE=1 to disable metadata reuse.
+#   POLYGEIST_RUNTIME_PREPARED_DIR=/path/to/prepared
+#                       Read-only, installation-level runtime objects (shim,
+#                       MLIR runner utilities, Thrust/CUB/ATen companions)
+#                       written once by `polygeist_build.sh --target=T
+#                       --prepare-runtime=DIR` with the same environment.
+#                       Reused only for an identical command, compiler and
+#                       source/header contents; otherwise compiled as usual.
+#   POLYGEIST_RUNTIME_CACHE_LOG=/path/events.jsonl
+#                       Record prepared runtime object hits and misses.
 #   POLYGEIST_RUNTIME_CACHE_DIR=/path/to/cache
 #                       Shared runtime object cache (requires ccache). Set
-#                       POLYGEIST_RUNTIME_NO_CACHE=1 to disable object reuse.
-#                       CCACHE_DISABLE is also respected.
+#                       POLYGEIST_RUNTIME_NO_CACHE=1 to disable object reuse
+#                       (prepared objects and ccache). CCACHE_DISABLE is also
+#                       respected.
 #   POLYGEIST_CPU_BLAS=1
 #                       Host or jetson-cpu target. Compile the CPU runtime with
 #                       CBLAS calls for BLAS-like symbols and link OpenBLAS by
@@ -160,6 +173,27 @@ runtime_compile() {
 }
 RT=$REPO_ROOT/runtime
 
+# Shared runtime objects are input-independent. Reuse a prepared object when
+# POLYGEIST_RUNTIME_PREPARED_DIR holds one for the identical command, compiler
+# and dependency contents; otherwise compile it (through ccache when enabled).
+# With --prepare-runtime=DIR every object is compiled and recorded in DIR.
+# POLYGEIST_RUNTIME_NO_CACHE=1 disables every form of runtime object reuse.
+RUNTIME_PREPARE_DIR=
+runtime_object() {  # runtime_object OUTPUT COMPILE-COMMAND...
+  local output=$1; shift
+  if [ -n "$RUNTIME_PREPARE_DIR" ]; then
+    $PYTHON "$SCRIPTS/runtime_objects.py" store --directory "$RUNTIME_PREPARE_DIR" \
+      --output "$output" -- "$@"
+    return
+  fi
+  if [ -n "${POLYGEIST_RUNTIME_PREPARED_DIR:-}" ] && [ "${POLYGEIST_RUNTIME_NO_CACHE:-0}" = 0 ] &&
+     $PYTHON "$SCRIPTS/runtime_objects.py" load --directory "$POLYGEIST_RUNTIME_PREPARED_DIR" \
+       --output "$output" -- "$@"; then
+    return
+  fi
+  runtime_compile "$@"
+}
+
 # Cross toolchain (used only when --target=jetson).
 CUDA_CROSS="${POLYGEIST_CUDA_CROSS_ROOT:-/usr/local/cuda-12.6/targets/sbsa-linux}"
 CUDNN_CROSS_INC=/usr/include/aarch64-linux-gnu
@@ -193,6 +227,7 @@ while [ "$#" -gt 0 ]; do
     --no-debuf|--no-linalg-debufferize) DEBUFFERIZE=0; shift ;;
     --semantic-mlir=*) SEMANTIC_MLIR="${1#--semantic-mlir=}"; shift ;;
     --whole-program) WHOLE_PROGRAM=1; shift ;;
+    --prepare-runtime=*) RUNTIME_PREPARE_DIR="${1#--prepare-runtime=}"; shift ;;
     -o)            OUT="$2"; shift 2 ;;
     -h|--help)     usage ;;
     *.c)
@@ -203,6 +238,7 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+if [ -z "$RUNTIME_PREPARE_DIR" ]; then
 [ -z "$INPUT" ] && { echo "ERROR: no .c input file provided" >&2; usage 1; }
 [ -f "$INPUT" ] || { echo "ERROR: input file $INPUT not found" >&2; exit 1; }
 [ -n "$HARNESS_INPUT" ] || HARNESS_INPUT="$INPUT"
@@ -210,6 +246,7 @@ done
 [ -z "$SEMANTIC_MLIR" ] || [ -f "$SEMANTIC_MLIR" ] || {
   echo "ERROR: semantic MLIR file $SEMANTIC_MLIR not found" >&2; exit 1;
 }
+fi
 case "$TARGET" in host|cuda|jetson-cpu|jetson) ;; *)
   echo "ERROR: --target must be 'host', 'cuda', 'jetson-cpu', or 'jetson' (got '$TARGET')" >&2; exit 1 ;;
 esac
@@ -235,6 +272,233 @@ if [ "$TARGET" = cuda ] || [ "$TARGET" = jetson ]; then
   CUDNN_CROSS_INC=$CUDNN_INC
   CUDNN_CROSS_LIB=$CUDNN_LIB
 fi
+
+# ─── Runtime target configuration and input-independent runtime objects ──
+# Compiler, flags and libraries of the shared runtime for this target. They
+# depend only on the target and the environment, never on the input.
+configure_runtime_target() {
+  if [ "$TARGET" = "host" ]; then
+    CC=$CLANG
+    CLANG_TARGET_ARGS=""
+    RT_SRC=$RT/polygeist_cublas_rt_cpu.c
+    RT_LIBS="-lm -lpthread"
+    if [ "${POLYGEIST_CPU_BLAS:-0}" != "0" ]; then
+      RT_CFLAGS+=("-DPOLYGEIST_CPU_USE_CBLAS")
+      if [ -n "${POLYGEIST_CPU_BLAS_CFLAGS:-}" ]; then
+        read -r -a _CPU_BLAS_CFLAGS <<< "$POLYGEIST_CPU_BLAS_CFLAGS"
+        RT_CFLAGS+=("${_CPU_BLAS_CFLAGS[@]}")
+      fi
+      RT_LIBS="${POLYGEIST_CPU_BLAS_LIBS:--lopenblas} $RT_LIBS"
+      echo "         + optimized CPU CBLAS runtime enabled"
+    fi
+  elif [ "$TARGET" = "jetson-cpu" ]; then
+    CC=$AARCH64_CC
+    CLANG_TARGET_ARGS="--target=aarch64-linux-gnu --gcc-toolchain=/usr"
+    RT_SRC=$RT/polygeist_cublas_rt_cpu.c
+    RT_LIBS="-lm -lpthread"
+    if [ "${POLYGEIST_CPU_BLAS:-0}" != "0" ]; then
+      RT_CFLAGS+=("-DPOLYGEIST_CPU_USE_CBLAS")
+      if [ -n "${POLYGEIST_CPU_BLAS_CFLAGS:-}" ]; then
+        read -r -a _CPU_BLAS_CFLAGS <<< "$POLYGEIST_CPU_BLAS_CFLAGS"
+        RT_CFLAGS+=("${_CPU_BLAS_CFLAGS[@]}")
+      fi
+      RT_LIBS="${POLYGEIST_CPU_BLAS_LIBS:--lopenblas} $RT_LIBS"
+      echo "         + optimized AArch64 CPU CBLAS runtime enabled"
+    fi
+  else
+    CC=$GPU_CC
+    CLANG_TARGET_ARGS="${GPU_CLANG_ARGS[*]}"
+    RT_SRC=$RT/polygeist_cublas_rt_cuda.c
+    RT_LIBS="-L$CUDA_LIBDIR -L$CUDA_LIBDIR/stubs -L$CUDNN_CROSS_LIB \
+             -lcudnn -lcublasLt -lcublas -lcufft -lcusparse -lcusolver \
+             -lcudart -lm -lpthread -ldl \
+             -Wl,-rpath,$GPU_RPATH"
+    if [ "$ABI_BACKEND" = pva ]; then
+      PVA_CUPVA_ROOT="${CUPVA_SDK_ROOT:?set CUPVA_SDK_ROOT for PVA builds}"
+      PVA_STAGED_LIBS="${PVA_LIB_STAGE:?set PVA_LIB_STAGE for PVA builds}"
+      PVA_TARGET_RPATH="${POLYGEIST_PVA_TARGET_RPATH:-/usr/lib/aarch64-linux-gnu:/usr/lib/aarch64-linux-gnu/nvidia}"
+      # Consume installed SDK headers; no vendor source checkout is required.
+      PVA_OPERATOR_INC="${PVA_OPERATOR_INCLUDE:-}"
+      PVA_NVCV_INC="${NVCV_INCLUDE:-}"
+      if [ -n "${PVASOL_ROOT:-}" ]; then
+        PVA_OPERATOR_INC="${PVA_OPERATOR_INC:-$PVASOL_ROOT/public/src/operator/include}"
+        PVA_NVCV_INC="${PVA_NVCV_INC:-$PVASOL_ROOT/public/3rdparty/cvcuda/src/nvcv/src/include}"
+      fi
+      : "${PVA_OPERATOR_INC:?set PVA_OPERATOR_INCLUDE to the installed operator headers}"
+      : "${PVA_NVCV_INC:?set NVCV_INCLUDE to installed CV-CUDA headers}"
+      for required in "$PVA_OPERATOR_INC/OpBoxFilter.h" \
+                      "$PVA_NVCV_INC/nvcv/Tensor.h" \
+                      "$PVA_CUPVA_ROOT/include/cupva_host.h" \
+                      "$PVA_STAGED_LIBS/libpva_operator.so"; do
+        [ -e "$required" ] || {
+          echo "ERROR: required staged PVA build input missing: $required" >&2
+          exit 1
+        }
+      done
+      RT_SRC=$RT/polygeist_pva_image_rt.c
+      RT_CFLAGS+=("-I$PVA_OPERATOR_INC" "-I$PVA_NVCV_INC"
+                 "-I$PVA_CUPVA_ROOT/include")
+      RT_LIBS="-L$PVA_STAGED_LIBS -L$CUDA_LIBDIR \
+               -lpva_operator -lnvcv_types -lcupva_host -lcudart \
+               -lm -lpthread -ldl -Wl,--allow-shlib-undefined \
+               -Wl,-rpath,$PVA_TARGET_RPATH"
+      echo "         + installed PVA runtime adapter"
+    fi
+    if [ "${POLYGEIST_MINIMAL_CUDA_RUNTIME:-0}" != "0" ]; then
+      RT_CFLAGS+=("-DPOLYGEIST_DISABLE_CUSPARSE"
+                 "-DPOLYGEIST_DISABLE_CUSOLVER"
+                 "-DPOLYGEIST_DISABLE_CUDNN_CLEANUP")
+      RT_LIBS="-L$CUDA_LIBDIR -L$CUDA_LIBDIR/stubs \
+               -lcublas -lcudart -lm -lpthread -ldl \
+               -Wl,-rpath,$GPU_RPATH"
+      echo "         + minimal cuBLAS/CUDA runtime linkage"
+    fi
+    if [ "${POLYGEIST_MINIMAL_CUDNN_RUNTIME:-0}" != "0" ]; then
+      RT_CFLAGS+=("-DPOLYGEIST_DISABLE_CUSPARSE"
+                 "-DPOLYGEIST_DISABLE_CUSOLVER")
+      RT_LIBS="-L$CUDA_LIBDIR -L$CUDA_LIBDIR/stubs \
+               -L$CUDNN_CROSS_LIB \
+               -lcudnn -lcublasLt -lcublas -lcudart -lm -lpthread -ldl \
+               -Wl,-rpath,$GPU_RPATH"
+      echo "         + minimal cuDNN/cuBLAS/CUDA runtime linkage"
+    fi
+    if [ "${POLYGEIST_MINIMAL_CUSPARSE_RUNTIME:-0}" != "0" ]; then
+      RT_CFLAGS+=("-DPOLYGEIST_DISABLE_CUFFT"
+                 "-DPOLYGEIST_DISABLE_CUSOLVER")
+      RT_LIBS="-L$CUDA_LIBDIR -L$CUDA_LIBDIR/stubs -L$CUDNN_CROSS_LIB \
+               -lcudnn -lcusparse -lcusolver -lcublasLt -lcublas -lcudart \
+               -lm -lpthread -ldl \
+               -Wl,-rpath,$GPU_RPATH"
+      echo "         + minimal cuSPARSE/cuBLAS/CUDA runtime linkage"
+    fi
+    if [ -n "${POLYGEIST_CUTENSORNET_ROOT:-}" ]; then
+      CUTENSORNET_ROOT=$POLYGEIST_CUTENSORNET_ROOT
+      [ -f "$CUTENSORNET_ROOT/include/cutensornet.h" ] || {
+        echo "ERROR: $CUTENSORNET_ROOT/include/cutensornet.h not found" >&2
+        exit 1
+      }
+      RT_CFLAGS+=("-DPOLYGEIST_ENABLE_CUTENSORNET"
+                 "-DPOLYGEIST_ENABLE_CUTENSOR"
+                 "-I$CUTENSORNET_ROOT/include"
+                 "-I${POLYGEIST_DEPENDENCY_ROOT:-$REPO_ROOT/third_party}/cuda_headers/cutensor/include")
+      RT_LIBS="-L$CUTENSORNET_ROOT/lib -lcutensornet -lcutensor $RT_LIBS"
+      echo "         + cuTensorNet runtime from $CUTENSORNET_ROOT"
+      if [ "${POLYGEIST_MINIMAL_CUTENSORNET_RUNTIME:-0}" != "0" ]; then
+        # With function-section GC, a contraction-only executable does not need
+        # the cuDNN/cuFFT/cuSPARSE portions of the shared runtime object.  Avoid
+        # recording those unrelated DSOs in DT_NEEDED; this is useful on lean
+        # Jetson installations that provide CUDA/cuBLAS but not every toolkit
+        # component.
+        RT_CFLAGS+=("-DPOLYGEIST_DISABLE_CUSPARSE"
+                   "-DPOLYGEIST_DISABLE_CUSOLVER"
+                   "-DPOLYGEIST_DISABLE_CUFFT"
+                   "-DPOLYGEIST_DISABLE_CUDNN_CLEANUP")
+        RT_LIBS="-L$CUTENSORNET_ROOT/lib -lcutensornet -lcutensor \
+                 -L$CUDA_LIBDIR -L$CUDA_LIBDIR/stubs \
+                 -lcusolver -lcusparse -lcublasLt -lcublas -lcudart -lm -lpthread -ldl \
+                 -Wl,-rpath,$GPU_RPATH"
+        echo "         + contraction-only runtime linkage"
+      fi
+    elif [ -n "${POLYGEIST_CUTENSOR_ROOT:-}" ]; then
+      CUTENSOR_ROOT=$POLYGEIST_CUTENSOR_ROOT
+      [ -f "$CUTENSOR_ROOT/include/cutensor.h" ] || {
+        echo "ERROR: $CUTENSOR_ROOT/include/cutensor.h not found" >&2
+        exit 1
+      }
+      RT_CFLAGS+=("-DPOLYGEIST_ENABLE_CUTENSOR" "-I$CUTENSOR_ROOT/include")
+      RT_LIBS="-L$CUTENSOR_ROOT/lib -l:libcutensor.so.2 $RT_LIBS"
+      echo "         + cuTENSOR runtime from $CUTENSOR_ROOT"
+    fi
+    if [ "$STENCIL_BACKEND" = "custen" ]; then
+      [ -n "${POLYGEIST_CUSTEN_LIB:-}" ] || {
+        echo "ERROR: POLYGEIST_CUSTEN_LIB is required for the cuSten backend" >&2
+        exit 1
+      }
+      [ -f "$POLYGEIST_CUSTEN_LIB" ] || {
+        echo "ERROR: cuSten adapter library $POLYGEIST_CUSTEN_LIB not found" >&2
+        exit 1
+      }
+      CUSTEN_LIB_DIR="$(cd "$(dirname "$POLYGEIST_CUSTEN_LIB")" && pwd)"
+      CUSTEN_LIB_NAME="$(basename "$POLYGEIST_CUSTEN_LIB")"
+      CUSTEN_LINK_NAME="${CUSTEN_LIB_NAME#lib}"
+      CUSTEN_LINK_NAME="${CUSTEN_LINK_NAME%.so}"
+      RT_LIBS="-L$CUSTEN_LIB_DIR -l$CUSTEN_LINK_NAME $RT_LIBS \
+               -Wl,-rpath,$CUSTEN_LIB_DIR:$GPU_RPATH"
+      echo "         + external cuSten backend from $POLYGEIST_CUSTEN_LIB"
+    fi
+  fi
+}
+
+NVCC_BIN="${POLYGEIST_NVCC:-/usr/local/cuda-12.6/bin/nvcc}"
+CCCL_INC="${POLYGEIST_DEPENDENCY_ROOT:-$REPO_ROOT/third_party}/cuda_headers/cuda_cccl/include/cccl"
+
+# Runtime shim and MLIR runner utilities -> $1/rt.o, $1/mlir_runner_utils.o.
+compile_runtime_shim() {
+  if [ "$ABI_BACKEND" = cpu ]; then
+    runtime_object "$1/rt.o" $CC -O2 -ffunction-sections -fdata-sections "${RT_CFLAGS[@]}" \
+      -c $RT_SRC -o "$1/rt.o"
+  else
+    runtime_object "$1/rt.o" $CC -O2 -ffunction-sections -fdata-sections "${RT_CFLAGS[@]}" \
+      -I$CUDA_CROSS/include -I$CUDNN_CROSS_INC \
+      -c $RT_SRC -o "$1/rt.o"
+  fi
+  runtime_object "$1/mlir_runner_utils.o" $CC -O2 -c $RT/polygeist_mlir_runner_utils.c \
+    -o "$1/mlir_runner_utils.o"
+}
+
+# Thrust FP32 transform/copy companion -> $1/thrust_runtime.o.
+compile_thrust_runtime() {
+  runtime_object "$1/thrust_runtime.o" "$NVCC_BIN" -O2 -std=c++17 \
+    -arch="$GPU_ARCH" \
+    "${GPU_NVCC_ARGS[@]}" \
+    --fmad=false --ftz=false --prec-div=true \
+    -Xcompiler=-fPIC,-ffunction-sections,-fdata-sections \
+    -I"$CCCL_INC" -I"$RT" \
+    -c "$RT/polygeist_thrust_rt.cu" -o "$1/thrust_runtime.o"
+}
+
+# ATen special-function scalar templates -> $1/aten_special_runtime.o.
+compile_aten_special_runtime() {
+  runtime_object "$1/aten_special_runtime.o" "$NVCC_BIN" -O2 -std=c++17 \
+    -arch="$GPU_ARCH" \
+    "${GPU_NVCC_ARGS[@]}" \
+    --fmad=false --ftz=false --prec-div=true --expt-relaxed-constexpr \
+    -Xcompiler=-fPIC,-ffunction-sections,-fdata-sections \
+    -I"$REPO_ROOT/generic_solver/lib_v3/support" \
+    -I"${POLYGEIST_DEPENDENCY_ROOT:-$REPO_ROOT/third_party}/pytorch" \
+    -I"${POLYGEIST_DEPENDENCY_ROOT:-$REPO_ROOT/third_party}/pytorch/aten/src" \
+    -I"$CCCL_INC" -I"$RT" \
+    -c "$RT/polygeist_aten_special_rt.cu" -o "$1/aten_special_runtime.o"
+}
+
+# CUB scan/reduce companion -> $1/cub_runtime.o.
+compile_cub_runtime() {
+  runtime_object "$1/cub_runtime.o" "$NVCC_BIN" -O2 -std=c++17 \
+    --fmad=false --ftz=false --prec-div=true \
+    -arch="$GPU_ARCH" \
+    "${GPU_NVCC_ARGS[@]}" \
+    -Xcompiler=-fPIC,-ffunction-sections,-fdata-sections \
+    -I"$CCCL_INC" -I"$RT" \
+    -c "$RT/polygeist_cub_scan_rt.cu" -o "$1/cub_runtime.o"
+}
+
+if [ -n "$RUNTIME_PREPARE_DIR" ]; then
+  echo "[polygeist] preparing runtime objects for target=$TARGET backend=$ABI_BACKEND in $RUNTIME_PREPARE_DIR"
+  mkdir -p "$RUNTIME_PREPARE_DIR"
+  RUNTIME_PREPARE_DIR=$(cd "$RUNTIME_PREPARE_DIR" && pwd)
+  configure_runtime_target
+  RUNTIME_SCRATCH=$(mktemp -d)
+  trap 'rm -rf "$RUNTIME_SCRATCH"' EXIT
+  compile_runtime_shim "$RUNTIME_SCRATCH"
+  if { [ "$TARGET" = jetson ] || [ "$TARGET" = cuda ]; } && [ "$ABI_BACKEND" = cuda ]; then
+    compile_thrust_runtime "$RUNTIME_SCRATCH"
+    compile_cub_runtime "$RUNTIME_SCRATCH"
+    compile_aten_special_runtime "$RUNTIME_SCRATCH"
+  fi
+  echo "═══ runtime preparation complete ═══"
+  exit 0
+fi
+
 [ -z "$OUT" ] && OUT="$(basename "$INPUT" .c)"
 
 WHOLE_PROGRAM_ENTRY=main
@@ -694,156 +958,7 @@ fi
 
 # ─── Step 8: per-target compile + harness prep ──────────────────────────
 echo "  [8/9] compile kernel.ll + wrapper + harness + runtime shim (target=$TARGET)"
-if [ "$TARGET" = "host" ]; then
-  CC=$CLANG
-  CLANG_TARGET_ARGS=""
-  RT_SRC=$RT/polygeist_cublas_rt_cpu.c
-  RT_LIBS="-lm -lpthread"
-  if [ "${POLYGEIST_CPU_BLAS:-0}" != "0" ]; then
-    RT_CFLAGS+=("-DPOLYGEIST_CPU_USE_CBLAS")
-    if [ -n "${POLYGEIST_CPU_BLAS_CFLAGS:-}" ]; then
-      read -r -a _CPU_BLAS_CFLAGS <<< "$POLYGEIST_CPU_BLAS_CFLAGS"
-      RT_CFLAGS+=("${_CPU_BLAS_CFLAGS[@]}")
-    fi
-    RT_LIBS="${POLYGEIST_CPU_BLAS_LIBS:--lopenblas} $RT_LIBS"
-    echo "         + optimized CPU CBLAS runtime enabled"
-  fi
-elif [ "$TARGET" = "jetson-cpu" ]; then
-  CC=$AARCH64_CC
-  CLANG_TARGET_ARGS="--target=aarch64-linux-gnu --gcc-toolchain=/usr"
-  RT_SRC=$RT/polygeist_cublas_rt_cpu.c
-  RT_LIBS="-lm -lpthread"
-  if [ "${POLYGEIST_CPU_BLAS:-0}" != "0" ]; then
-    RT_CFLAGS+=("-DPOLYGEIST_CPU_USE_CBLAS")
-    if [ -n "${POLYGEIST_CPU_BLAS_CFLAGS:-}" ]; then
-      read -r -a _CPU_BLAS_CFLAGS <<< "$POLYGEIST_CPU_BLAS_CFLAGS"
-      RT_CFLAGS+=("${_CPU_BLAS_CFLAGS[@]}")
-    fi
-    RT_LIBS="${POLYGEIST_CPU_BLAS_LIBS:--lopenblas} $RT_LIBS"
-    echo "         + optimized AArch64 CPU CBLAS runtime enabled"
-  fi
-else
-  CC=$GPU_CC
-  CLANG_TARGET_ARGS="${GPU_CLANG_ARGS[*]}"
-  RT_SRC=$RT/polygeist_cublas_rt_cuda.c
-  RT_LIBS="-L$CUDA_LIBDIR -L$CUDA_LIBDIR/stubs -L$CUDNN_CROSS_LIB \
-           -lcudnn -lcublasLt -lcublas -lcufft -lcusparse -lcusolver \
-           -lcudart -lm -lpthread -ldl \
-           -Wl,-rpath,$GPU_RPATH"
-  if [ "$ABI_BACKEND" = pva ]; then
-    PVA_CUPVA_ROOT="${CUPVA_SDK_ROOT:?set CUPVA_SDK_ROOT for PVA builds}"
-    PVA_STAGED_LIBS="${PVA_LIB_STAGE:?set PVA_LIB_STAGE for PVA builds}"
-    PVA_TARGET_RPATH="${POLYGEIST_PVA_TARGET_RPATH:-/usr/lib/aarch64-linux-gnu:/usr/lib/aarch64-linux-gnu/nvidia}"
-    # Consume installed SDK headers; no vendor source checkout is required.
-    PVA_OPERATOR_INC="${PVA_OPERATOR_INCLUDE:-}"
-    PVA_NVCV_INC="${NVCV_INCLUDE:-}"
-    if [ -n "${PVASOL_ROOT:-}" ]; then
-      PVA_OPERATOR_INC="${PVA_OPERATOR_INC:-$PVASOL_ROOT/public/src/operator/include}"
-      PVA_NVCV_INC="${PVA_NVCV_INC:-$PVASOL_ROOT/public/3rdparty/cvcuda/src/nvcv/src/include}"
-    fi
-    : "${PVA_OPERATOR_INC:?set PVA_OPERATOR_INCLUDE to the installed operator headers}"
-    : "${PVA_NVCV_INC:?set NVCV_INCLUDE to installed CV-CUDA headers}"
-    for required in "$PVA_OPERATOR_INC/OpBoxFilter.h" \
-                    "$PVA_NVCV_INC/nvcv/Tensor.h" \
-                    "$PVA_CUPVA_ROOT/include/cupva_host.h" \
-                    "$PVA_STAGED_LIBS/libpva_operator.so"; do
-      [ -e "$required" ] || {
-        echo "ERROR: required staged PVA build input missing: $required" >&2
-        exit 1
-      }
-    done
-    RT_SRC=$RT/polygeist_pva_image_rt.c
-    RT_CFLAGS+=("-I$PVA_OPERATOR_INC" "-I$PVA_NVCV_INC"
-               "-I$PVA_CUPVA_ROOT/include")
-    RT_LIBS="-L$PVA_STAGED_LIBS -L$CUDA_LIBDIR \
-             -lpva_operator -lnvcv_types -lcupva_host -lcudart \
-             -lm -lpthread -ldl -Wl,--allow-shlib-undefined \
-             -Wl,-rpath,$PVA_TARGET_RPATH"
-    echo "         + installed PVA runtime adapter"
-  fi
-  if [ "${POLYGEIST_MINIMAL_CUDA_RUNTIME:-0}" != "0" ]; then
-    RT_CFLAGS+=("-DPOLYGEIST_DISABLE_CUSPARSE"
-               "-DPOLYGEIST_DISABLE_CUSOLVER"
-               "-DPOLYGEIST_DISABLE_CUDNN_CLEANUP")
-    RT_LIBS="-L$CUDA_LIBDIR -L$CUDA_LIBDIR/stubs \
-             -lcublas -lcudart -lm -lpthread -ldl \
-             -Wl,-rpath,$GPU_RPATH"
-    echo "         + minimal cuBLAS/CUDA runtime linkage"
-  fi
-  if [ "${POLYGEIST_MINIMAL_CUDNN_RUNTIME:-0}" != "0" ]; then
-    RT_CFLAGS+=("-DPOLYGEIST_DISABLE_CUSPARSE"
-               "-DPOLYGEIST_DISABLE_CUSOLVER")
-    RT_LIBS="-L$CUDA_LIBDIR -L$CUDA_LIBDIR/stubs \
-             -L$CUDNN_CROSS_LIB \
-             -lcudnn -lcublasLt -lcublas -lcudart -lm -lpthread -ldl \
-             -Wl,-rpath,$GPU_RPATH"
-    echo "         + minimal cuDNN/cuBLAS/CUDA runtime linkage"
-  fi
-  if [ "${POLYGEIST_MINIMAL_CUSPARSE_RUNTIME:-0}" != "0" ]; then
-    RT_CFLAGS+=("-DPOLYGEIST_DISABLE_CUFFT"
-               "-DPOLYGEIST_DISABLE_CUSOLVER")
-    RT_LIBS="-L$CUDA_LIBDIR -L$CUDA_LIBDIR/stubs -L$CUDNN_CROSS_LIB \
-             -lcudnn -lcusparse -lcusolver -lcublasLt -lcublas -lcudart \
-             -lm -lpthread -ldl \
-             -Wl,-rpath,$GPU_RPATH"
-    echo "         + minimal cuSPARSE/cuBLAS/CUDA runtime linkage"
-  fi
-  if [ -n "${POLYGEIST_CUTENSORNET_ROOT:-}" ]; then
-    CUTENSORNET_ROOT=$POLYGEIST_CUTENSORNET_ROOT
-    [ -f "$CUTENSORNET_ROOT/include/cutensornet.h" ] || {
-      echo "ERROR: $CUTENSORNET_ROOT/include/cutensornet.h not found" >&2
-      exit 1
-    }
-    RT_CFLAGS+=("-DPOLYGEIST_ENABLE_CUTENSORNET"
-               "-DPOLYGEIST_ENABLE_CUTENSOR"
-               "-I$CUTENSORNET_ROOT/include"
-               "-I${POLYGEIST_DEPENDENCY_ROOT:-$REPO_ROOT/third_party}/cuda_headers/cutensor/include")
-    RT_LIBS="-L$CUTENSORNET_ROOT/lib -lcutensornet -lcutensor $RT_LIBS"
-    echo "         + cuTensorNet runtime from $CUTENSORNET_ROOT"
-    if [ "${POLYGEIST_MINIMAL_CUTENSORNET_RUNTIME:-0}" != "0" ]; then
-      # With function-section GC, a contraction-only executable does not need
-      # the cuDNN/cuFFT/cuSPARSE portions of the shared runtime object.  Avoid
-      # recording those unrelated DSOs in DT_NEEDED; this is useful on lean
-      # Jetson installations that provide CUDA/cuBLAS but not every toolkit
-      # component.
-      RT_CFLAGS+=("-DPOLYGEIST_DISABLE_CUSPARSE"
-                 "-DPOLYGEIST_DISABLE_CUSOLVER"
-                 "-DPOLYGEIST_DISABLE_CUFFT"
-                 "-DPOLYGEIST_DISABLE_CUDNN_CLEANUP")
-      RT_LIBS="-L$CUTENSORNET_ROOT/lib -lcutensornet -lcutensor \
-               -L$CUDA_LIBDIR -L$CUDA_LIBDIR/stubs \
-               -lcusolver -lcusparse -lcublasLt -lcublas -lcudart -lm -lpthread -ldl \
-               -Wl,-rpath,$GPU_RPATH"
-      echo "         + contraction-only runtime linkage"
-    fi
-  elif [ -n "${POLYGEIST_CUTENSOR_ROOT:-}" ]; then
-    CUTENSOR_ROOT=$POLYGEIST_CUTENSOR_ROOT
-    [ -f "$CUTENSOR_ROOT/include/cutensor.h" ] || {
-      echo "ERROR: $CUTENSOR_ROOT/include/cutensor.h not found" >&2
-      exit 1
-    }
-    RT_CFLAGS+=("-DPOLYGEIST_ENABLE_CUTENSOR" "-I$CUTENSOR_ROOT/include")
-    RT_LIBS="-L$CUTENSOR_ROOT/lib -l:libcutensor.so.2 $RT_LIBS"
-    echo "         + cuTENSOR runtime from $CUTENSOR_ROOT"
-  fi
-  if [ "$STENCIL_BACKEND" = "custen" ]; then
-    [ -n "${POLYGEIST_CUSTEN_LIB:-}" ] || {
-      echo "ERROR: POLYGEIST_CUSTEN_LIB is required for the cuSten backend" >&2
-      exit 1
-    }
-    [ -f "$POLYGEIST_CUSTEN_LIB" ] || {
-      echo "ERROR: cuSten adapter library $POLYGEIST_CUSTEN_LIB not found" >&2
-      exit 1
-    }
-    CUSTEN_LIB_DIR="$(cd "$(dirname "$POLYGEIST_CUSTEN_LIB")" && pwd)"
-    CUSTEN_LIB_NAME="$(basename "$POLYGEIST_CUSTEN_LIB")"
-    CUSTEN_LINK_NAME="${CUSTEN_LIB_NAME#lib}"
-    CUSTEN_LINK_NAME="${CUSTEN_LINK_NAME%.so}"
-    RT_LIBS="-L$CUSTEN_LIB_DIR -l$CUSTEN_LINK_NAME $RT_LIBS \
-             -Wl,-rpath,$CUSTEN_LIB_DIR:$GPU_RPATH"
-    echo "         + external cuSten backend from $POLYGEIST_CUSTEN_LIB"
-  fi
-fi
+configure_runtime_target
 
 SPEC_RUNTIME_OBJECTS=()
 N_RUNTIME_CALL=$(grep -cE 'call @polygeist_v2_' "$WORK/abi_canon.mlir" || true)
@@ -867,59 +982,6 @@ if [ "$N_RUNTIME_CALL" -gt 0 ]; then
     RT_LIBS="${POLYGEIST_CPU_BLAS_LIBS:--lopenblas} $RT_LIBS"
   fi
   SPEC_RUNTIME_OBJECTS+=("$WORK/spec_runtime.o")
-fi
-
-# Pointwise DIV stages use the actual Thrust FP32 transform implementation.
-# Precise division and subnormal support are part of this backend's contract.
-if { [ "$TARGET" = jetson ] || [ "$TARGET" = cuda ]; } && [ "$ABI_BACKEND" = cuda ] &&
-   { grep -Eq 'polygeist_thrust_|polygeist_aten_special_' "$WORK/spec_runtime/polygeist_v2_rt_cuda.c" 2>/dev/null ||
-     grep -Eq '@polygeist_v2_memref_copy\b' "$WORK/abi_canon.mlir"; }; then
-  runtime_compile "${POLYGEIST_NVCC:-/usr/local/cuda-12.6/bin/nvcc}" -O2 -std=c++17 \
-    -arch="$GPU_ARCH" \
-    "${GPU_NVCC_ARGS[@]}" \
-    --fmad=false --ftz=false --prec-div=true \
-    -Xcompiler=-fPIC,-ffunction-sections,-fdata-sections \
-    -I"${POLYGEIST_DEPENDENCY_ROOT:-$REPO_ROOT/third_party}/cuda_headers/cuda_cccl/include/cccl" -I"$RT" \
-    -c "$RT/polygeist_thrust_rt.cu" -o "$WORK/thrust_runtime.o"
-  SPEC_RUNTIME_OBJECTS+=("$WORK/thrust_runtime.o")
-  # Link the actual ATen scalar templates only when an imported special-function
-  # ABI entry is referenced. Other GPU builds do not require PyTorch headers.
-  if grep -Eq '@polygeist_v2_transform_thrust_(calc_|bessel_|modified_bessel_)' "$WORK/kernel.ll"; then
-    runtime_compile "${POLYGEIST_NVCC:-/usr/local/cuda-12.6/bin/nvcc}" -O2 -std=c++17 \
-      -arch="$GPU_ARCH" \
-      "${GPU_NVCC_ARGS[@]}" \
-      --fmad=false --ftz=false --prec-div=true --expt-relaxed-constexpr \
-      -Xcompiler=-fPIC,-ffunction-sections,-fdata-sections \
-      -I"$REPO_ROOT/generic_solver/lib_v3/support" \
-      -I"${POLYGEIST_DEPENDENCY_ROOT:-$REPO_ROOT/third_party}/pytorch" \
-      -I"${POLYGEIST_DEPENDENCY_ROOT:-$REPO_ROOT/third_party}/pytorch/aten/src" \
-      -I"${POLYGEIST_DEPENDENCY_ROOT:-$REPO_ROOT/third_party}/cuda_headers/cuda_cccl/include/cccl" -I"$RT" \
-      -c "$RT/polygeist_aten_special_rt.cu" -o "$WORK/aten_special_runtime.o"
-    SPEC_RUNTIME_OBJECTS+=("$WORK/aten_special_runtime.o")
-  fi
-  RT_LIBS="-lstdc++ $RT_LIBS"
-fi
-
-# CUB is a template library; its fixed C ABI is compiled with the pinned public
-# CCCL headers. Generated wrappers call this ABI after proving the reference.
-# Imported API names may include the member operation (for example,
-# DeviceScanInclusiveScanInit); all operations in these families need the
-# same CUB companion object.
-NEEDS_CUB=$(grep -cE 'call @polygeist_v2_(Device(Reduce|Scan|SegmentedReduce|Histogram)[[:alnum:]]*|ThreadReduce)_' "$WORK/abi_canon.mlir" || true)
-if [ "${POLYGEIST_ENABLE_CUB:-0}" != "0" ] || [ "$NEEDS_CUB" -gt 0 ]; then
-  if [ "$TARGET" != jetson ] && [ "$TARGET" != cuda ] || [ "$ABI_BACKEND" != cuda ]; then
-    echo "ERROR: CUB runtime requires a CUDA target" >&2
-    exit 1
-  fi
-  runtime_compile "${POLYGEIST_NVCC:-/usr/local/cuda-12.6/bin/nvcc}" -O2 -std=c++17 \
-    --fmad=false --ftz=false --prec-div=true \
-    -arch="$GPU_ARCH" \
-    "${GPU_NVCC_ARGS[@]}" \
-    -Xcompiler=-fPIC,-ffunction-sections,-fdata-sections \
-    -I"${POLYGEIST_DEPENDENCY_ROOT:-$REPO_ROOT/third_party}/cuda_headers/cuda_cccl/include/cccl" -I"$RT" \
-    -c "$RT/polygeist_cub_scan_rt.cu" -o "$WORK/cub_runtime.o"
-  SPEC_RUNTIME_OBJECTS+=("$WORK/cub_runtime.o")
-  RT_LIBS="-lstdc++ $RT_LIBS"
 fi
 
 # Kernel (lifted) — use Polygeist clang for both host and cross.
@@ -1022,15 +1084,55 @@ if [ "$WHOLE_PROGRAM" -ne 0 ]; then
 fi
 
 # Runtime shim. For jetson target we also need cuda + cudnn headers.
-if [ "$ABI_BACKEND" = cpu ]; then
-  runtime_compile $CC -O2 -ffunction-sections -fdata-sections "${RT_CFLAGS[@]}" \
-    -c $RT_SRC -o $WORK/rt.o
-  runtime_compile $CC -O2 -c $RT/polygeist_mlir_runner_utils.c -o $WORK/mlir_runner_utils.o
-else
-  runtime_compile $CC -O2 -ffunction-sections -fdata-sections "${RT_CFLAGS[@]}" \
-    -I$CUDA_CROSS/include -I$CUDNN_CROSS_INC \
-    -c $RT_SRC -o $WORK/rt.o
-  runtime_compile $CC -O2 -c $RT/polygeist_mlir_runner_utils.c -o $WORK/mlir_runner_utils.o
+compile_runtime_shim "$WORK"
+
+# Pointwise DIV stages use the actual Thrust FP32 transform implementation.
+# Precise division and subnormal support are part of this backend's contract.
+# Generated code can call Thrust directly, or call a runtime-shim function that
+# does (for example, broadcast inputs of the descriptor-based cuDNN pointwise
+# graph). Follow the shim's function sections from what the application
+# objects reference, as the linker's --gc-sections will, so that a reachable
+# strong reference to the Thrust companion always links it.
+NEEDS_THRUST=0
+if { [ "$TARGET" = jetson ] || [ "$TARGET" = cuda ]; } && [ "$ABI_BACKEND" = cuda ]; then
+  if grep -Eq 'polygeist_thrust_|polygeist_aten_special_' "$WORK/spec_runtime/polygeist_v2_rt_cuda.c" 2>/dev/null ||
+     grep -Eq '@polygeist_v2_memref_copy\b' "$WORK/abi_canon.mlir"; then
+    NEEDS_THRUST=1
+  else
+    LINK_CONSUMERS=("$WORK/kernel.o" "$WORK/wrapper.o" "$WORK/harness.o" "${SPEC_RUNTIME_OBJECTS[@]}")
+    if $PYTHON "$SCRIPTS/runtime_objects.py" needs --readelf "${GPU_READELF:-readelf}" \
+         --library "$WORK/rt.o" "${LINK_CONSUMERS[@]}" | grep -q '^polygeist_thrust_'; then
+      NEEDS_THRUST=1
+      echo "         + Thrust companion required through the runtime shim"
+    fi
+  fi
+fi
+if [ "$NEEDS_THRUST" -ne 0 ]; then
+  compile_thrust_runtime "$WORK"
+  SPEC_RUNTIME_OBJECTS+=("$WORK/thrust_runtime.o")
+  # Link the actual ATen scalar templates only when an imported special-function
+  # ABI entry is referenced. Other GPU builds do not require PyTorch headers.
+  if grep -Eq '@polygeist_v2_transform_thrust_(calc_|bessel_|modified_bessel_)' "$WORK/kernel.ll"; then
+    compile_aten_special_runtime "$WORK"
+    SPEC_RUNTIME_OBJECTS+=("$WORK/aten_special_runtime.o")
+  fi
+  RT_LIBS="-lstdc++ $RT_LIBS"
+fi
+
+# CUB is a template library; its fixed C ABI is compiled with the pinned public
+# CCCL headers. Generated wrappers call this ABI after proving the reference.
+# Imported API names may include the member operation (for example,
+# DeviceScanInclusiveScanInit); all operations in these families need the
+# same CUB companion object.
+NEEDS_CUB=$(grep -cE 'call @polygeist_v2_(Device(Reduce|Scan|SegmentedReduce|Histogram)[[:alnum:]]*|ThreadReduce)_' "$WORK/abi_canon.mlir" || true)
+if [ "${POLYGEIST_ENABLE_CUB:-0}" != "0" ] || [ "$NEEDS_CUB" -gt 0 ]; then
+  if [ "$TARGET" != jetson ] && [ "$TARGET" != cuda ] || [ "$ABI_BACKEND" != cuda ]; then
+    echo "ERROR: CUB runtime requires a CUDA target" >&2
+    exit 1
+  fi
+  compile_cub_runtime "$WORK"
+  SPEC_RUNTIME_OBJECTS+=("$WORK/cub_runtime.o")
+  RT_LIBS="-lstdc++ $RT_LIBS"
 fi
 
 # Polybench utility .c — only if the harness uses POLYBENCH macros and the

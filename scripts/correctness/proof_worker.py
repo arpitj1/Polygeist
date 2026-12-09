@@ -20,6 +20,9 @@ def tree(value):
     return tuple(map(tree,value)) if isinstance(value,list) else value
 
 
+_SEARCH=None
+
+
 def prove(request):
     K.configure_matcher(collect_egraph_sizes=request['collect'])
     A.install_linalg_level(K)
@@ -35,7 +38,19 @@ def prove(request):
         left,right=[convert(request[k]) for k in ('left','right')]
         unions=[tuple(map(convert,pair)) for pair in request['unions']]
         facts=[tuple(map(convert,pair)) for pair in request['facts']]
-        result=E._check_equal_local(left,right,unions,facts,request['iterations'],request['collect'])
+        if request.get('graph_reuse'):
+            # Budget-bounded proofs replace in-process ones: keep their
+            # prepared graph (push/pop per proof) instead of a fresh one.
+            from region_match.search import Search,_CURRENT
+            global _SEARCH
+            _SEARCH=_SEARCH or Search()
+            token=_CURRENT.set(_SEARCH)
+            try:
+                result=E._check_equal_local(left,right,unions,facts,request['iterations'],request['collect'])
+            finally:
+                _CURRENT.reset(token)
+        else:
+            result=E._check_equal_local(left,right,unions,facts,request['iterations'],request['collect'])
         return dict(result=vars(result))
     raise ValueError('unknown proof kind')
 

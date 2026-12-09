@@ -1,4 +1,5 @@
 """Optional per-proof deadline and measurements for reproducible EqSat studies."""
+import contextlib
 import json
 import atexit
 import os
@@ -70,11 +71,65 @@ def graph_call(request, seconds):
         raise
 
 
+_NO_DEADLINE = 0
+
+
+@contextlib.contextmanager
+def without_deadline():
+    """Run the enclosed proofs in process without a per-proof deadline.
+
+    Used for application-independent preparation (the region specification
+    catalog), whose result must not depend on the build's proof deadline."""
+    global _NO_DEADLINE
+    _NO_DEADLINE += 1
+    try:
+        yield
+    finally:
+        _NO_DEADLINE -= 1
+
+
 def deadline_seconds():
+    """The configured per-proof deadline (0: none); stable within a run."""
+    if _NO_DEADLINE:
+        return 0.0
     value = float(os.environ.get('POLYGEIST_SATURATION_TIMEOUT', '0'))
     if value < 0 or value != value or value == float('inf'):
         raise ValueError('POLYGEIST_SATURATION_TIMEOUT must be finite and nonnegative')
     return value
+
+
+_BUDGET_ENDS = []
+
+
+@contextlib.contextmanager
+def budget(seconds):
+    """Bound every proof started inside to finish within `seconds` from now.
+
+    A search budget enforced with SIGALRM cannot stop native equality
+    saturation: one egglog run step does not return to the interpreter, so
+    the alarm handler waits for it (aten_hardsigmoid spent >24 min in one
+    step, far beyond its region budget).  Proofs started inside this context run
+    in the killable worker with at most the budget's remaining time.  A
+    budget <= 0 is no budget, as for signal.alarm(0)."""
+    if not seconds or seconds <= 0:
+        yield
+        return
+    _BUDGET_ENDS.append(time.monotonic() + float(seconds))
+    try:
+        yield
+    finally:
+        _BUDGET_ENDS.pop()
+
+
+def proof_seconds():
+    """Time limit for the next proof: the configured deadline, cut to what
+    remains of any enclosing budget.  0 means in process, unbounded."""
+    seconds = deadline_seconds()
+    if _NO_DEADLINE or not _BUDGET_ENDS:
+        return seconds
+    # graph_call treats an exhausted limit as an immediate ProofDeadline.
+    remaining = max(min(_BUDGET_ENDS) - time.monotonic(), 1e-6)
+    return min(seconds, remaining) if seconds else remaining
 
 
 def measured_sizes():

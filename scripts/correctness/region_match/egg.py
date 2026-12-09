@@ -387,12 +387,19 @@ def check_equal(fa: Term, fs: Term, unions: list[tuple], facts: list[tuple],
             result.ms = 0.0
             result.cached = True
             return result
+    # The configured deadline keys the cache; the limit applied also honours
+    # an enclosing search budget (proof_metrics.budget), so a region proof
+    # ends with the budget even when no deadline is configured.
+    limit = metrics.proof_seconds()
     try:
-        if seconds:
+        if limit:
             payload=metrics.graph_call(dict(kind='region',left=str(fa),right=str(fs),
                 unions=[[str(a),str(b)] for a,b in unions],
                 facts=[[str(a),str(b)] for a,b in facts],iterations=iters,
-                collect=collect or metrics.measured_sizes()),seconds)['result']
+                collect=collect or metrics.measured_sizes(),
+                # Only the budget bounds this proof: reuse a prepared graph,
+                # as the in-process path it replaces does.
+                **({'graph_reuse':True} if not seconds else {})),limit)['result']
             result=EggResult(False,0,0,0,0)
             result.__dict__.update(payload)
         else:
@@ -401,7 +408,7 @@ def check_equal(fa: Term, fs: Term, unions: list[tuple], facts: list[tuple],
         result = EggResult(False, 0, 0, 0, 0)
         timeout = True
     except RuntimeError as exception:
-        if not seconds:
+        if not limit:
             raise
         result = EggResult(False, 0, 0, 0, 0)
         error = str(exception)

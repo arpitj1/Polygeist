@@ -340,11 +340,50 @@ def splice(path: Path, tag: str, body: str) -> str:
     return text[:m.start(2)] + body + text[m.end(2):]
 
 
-def required_calls(calls, ir):
+def _template_text(path: Path, seen=None) -> str:
+    """Hand-written part of a runtime template plus the files it #includes
+    from the runtime directory (generated wrapper blocks excluded)."""
+    seen = set() if seen is None else seen
+    if path in seen or not path.is_file():
+        return ''
+    seen.add(path)
+    text = re.sub(r'/\* BEGIN GENERATED (\w+) \*/\n.*?/\* END GENERATED \1 \*/', '',
+                  path.read_text(), flags=re.S)
+    for name in re.findall(r'^\s*#\s*include\s+"([^"]+)"', text, re.M):
+        text += '\n' + _template_text(path.parent / name, seen)
+    return text
+
+
+def _defined_helpers(text: str) -> set:
+    """Names `X` of external `polygeist_v2_X` functions defined (with a body)
+    in C text; `static` definitions are not linkable and are skipped."""
+    names = set()
+    for m in re.finditer(r'^[A-Za-z_][\w \t\*]*?\bpolygeist_v2_(\w+)\s*\(', text, re.M):
+        if re.search(r'\bstatic\b', m.group(0)):
+            continue
+        depth, i = 1, m.end()
+        while i < len(text) and depth:
+            depth += {'(': 1, ')': -1}.get(text[i], 0)
+            i += 1
+        if re.match(r'\s*\{', text[i:]):
+            names.add(m.group(1))
+    return names
+
+
+def template_helpers(templates=(CPU, CUDA)) -> set:
+    """Runtime-support functions (memref copies, matrix packing) that every
+    CPU/CUDA runtime template defines itself, independent of the ABI table.
+    Lowering may call them directly; they need no generated adapter."""
+    sets = [_defined_helpers(_template_text(p)) for p in templates]
+    return set.intersection(*sets) if sets else set()
+
+
+def required_calls(calls, ir, helpers=None):
     """Retain adapters referenced by the lowered application, including addresses."""
     names = set(re.findall(r'@polygeist_v2_([\w]+)', ir))
-    # This helper is supplied by the runtime template, not the imported ABI table.
-    names.discard('memref_copy')
+    # Support functions defined by the runtime templates themselves (not the
+    # imported ABI table) are compiled into every runtime object.
+    names -= template_helpers() if helpers is None else helpers
     unknown = names - calls.keys()
     if unknown:
         raise ValueError('Unknown runtime adapters: ' + ', '.join(sorted(unknown)))

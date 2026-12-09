@@ -157,11 +157,30 @@ else:
                 self.assertNotEqual(M._cache_key(str(self.specs)), original, name)
                 path.write_bytes(before)
             for variable, value in [('POLYGEIST_NUMERIC_MODEL', 'strict'),
-                                    ('EQSAT_ABLATION', 'none'),
-                                    ('POLYGEIST_SATURATION_TIMEOUT', '1')]:
+                                    ('EQSAT_ABLATION', 'none')]:
                 with patch.dict(os.environ, {variable: value}):
                     self.assertNotEqual(M._cache_key(str(self.specs)), original, variable)
+            # Preparation (deadline unset) and builds (a deadline) share entries.
+            for value in ('0', '1', '10'):
+                with patch.dict(os.environ, POLYGEIST_SATURATION_TIMEOUT=value):
+                    self.assertEqual(M._cache_key(str(self.specs)), original, value)
             self.assertEqual(M._cache_key(str(self.specs)), original)
+
+    def test_catalog_construction_ignores_proof_deadline(self):
+        # Stage validation must not time out differently per build: with a
+        # deadline set, catalog proofs still run in process to completion.
+        import proof_metrics
+        self.populate()
+        results = []
+        for value in ('0', '10'):
+            with patch.dict(os.environ, POLYGEIST_SATURATION_TIMEOUT=value, REGION_MATCH_NO_CACHE='1',
+                            POLYGEIST_NUMERIC_MODEL='relaxed'), \
+                    patch.object(M, '_SPEC_CACHE', {}), \
+                    patch.object(proof_metrics, 'graph_call', side_effect=AssertionError('deadline used')):
+                results.append([(s.name, s.validation) for s in M.load_specs(str(self.specs))])
+                self.assertEqual(proof_metrics.deadline_seconds(), float(value))
+        self.assertEqual(results[0], results[1])
+        self.assertIn('equivalent', results[0][0][1])
 
     def test_loaded_cache_uses_current_reference_directory(self):
         self.populate()

@@ -1782,12 +1782,17 @@ def splice_region_matches(text: str, report: list, budget: int = 600,
         return text
     report.append({"region_catalog_ms": round((time.perf_counter() - started) * 1000, 3)})
 
+    import proof_metrics
+
     def _alarm(*_):
         raise _RegionTimeout()
     old = signal.signal(signal.SIGALRM, _alarm)
     signal.alarm(budget)
     try:
-        regions = match_regions(text, str(SPEC_DIR), allowed_specs=allowed_specs)
+        # The alarm cannot interrupt a native saturation step; the proof
+        # budget runs each proof in a worker killed when the budget ends.
+        with proof_metrics.budget(budget):
+            regions = match_regions(text, str(SPEC_DIR), allowed_specs=allowed_specs)
     except _RegionTimeout:
         report.append({"region_match": f"timeout after {budget}s"})
         return text
